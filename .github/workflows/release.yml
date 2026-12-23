@@ -13,6 +13,7 @@ jobs:
   build:
     name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -21,18 +22,22 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             archive: tar.gz
+            bin: bbox
           - name: bbox-macos-arm64
             os: macos-14
             target: aarch64-apple-darwin
             archive: tar.gz
+            bin: bbox
           - name: bbox-macos-x64
             os: macos-14
             target: x86_64-apple-darwin
             archive: tar.gz
+            bin: bbox
           - name: bbox-windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            bin: bbox.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,6 +60,34 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked -p bbox-cli --target ${{ matrix.target }}
+
+      - name: Smoke test packaged binary (unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$bin" --version
+          "$bin" --help | grep -E '^\s+(wrap|proxy|log|diff|rewind|policy|ui|doctor|export|approve|mcp-shim)\b'
+          BBOX_HOME="$(mktemp -d)" "$bin" doctor --verify-chain --audit-egress >/dev/null
+          BBOX_HOME="$(mktemp -d)" "$bin" ui --headless-smoke >/dev/null
+
+      - name: Smoke test packaged binary (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw "version failed" }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "help failed" }
+          $homeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bbox-rel-" + [Guid]::NewGuid().ToString('N'))
+          $env:BBOX_HOME = $homeDir
+          & $bin doctor --verify-chain --audit-egress | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "doctor failed" }
+          & $bin ui --headless-smoke | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ui smoke failed" }
+          Remove-Item -LiteralPath $homeDir -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
@@ -82,12 +115,14 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}.*
           if-no-files-found: error
+          retention-days: 1
 
   publish:
     name: publish GitHub release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Download packaged binaries
         uses: actions/download-artifact@v4
