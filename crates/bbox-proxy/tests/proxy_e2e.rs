@@ -670,3 +670,39 @@ async fn streamed_upstream_secrets_are_redacted_before_ledger_persistence() {
     );
     assert!(state.ledger.verify_chain(&session_id).unwrap().valid);
 }
+
+#[tokio::test]
+async fn single_call_cap_blocks_before_upstream_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream =
+        start_mock(Router::new().route("/v1/chat/completions", post(auto_sse_handler))).await;
+    let mut config = PolicyConfig::preset("balanced").unwrap();
+    config.budget.max_single_call_usd = 0.0001;
+    let mut options = balanced_options(dir.path(), upstream);
+    options.policy_config = Some(config);
+    let state = ProxyState::new(options).unwrap();
+    let proxy = start_proxy(state.clone()).await;
+    let http = client();
+
+    let body = json!({
+        "model": "gpt-4o",
+        "max_tokens": 100_000,
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let resp = http
+        .post(format!("{proxy}/v1/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 402);
+    let payload = read_json(resp).await;
+    assert_eq!(payload["error"]["code"], "BLACKBOX_SINGLE_CALL_CAP");
+    assert_eq!(payload["error"]["max_single_call_usd"], 0.0001);
+
+    let event = wait_for_event(&state, "llm_blocked", Some("block")).await;
+    assert!(event.payload_json.contains("BLACKBOX_SINGLE_CALL_CAP"));
+    assert!(state.ledger.verify_chain(&state.session_id).unwrap().valid);
+}

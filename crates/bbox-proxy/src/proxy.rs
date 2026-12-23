@@ -108,6 +108,41 @@ fn extract_model(body: &[u8]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Conservative pre-flight estimate for `max_single_call_usd` enforcement.
+///
+/// Input tokens are estimated from the raw request size; the output side uses
+/// the caller's declared `max_tokens`/`max_completion_tokens` ceiling when
+/// present (otherwise the input estimate), so a call that could exceed the cap
+/// is rejected before any upstream spend. Returns the estimated USD cost.
+fn estimate_single_call_usd(state: &ProxyState, provider: &str, body: &[u8], model: &str) -> f64 {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return 0.0,
+    };
+    let input_tokens = crate::sse::estimate_tokens(body.len());
+    let declared_output = value
+        .get("max_completion_tokens")
+        .or_else(|| value.get("max_tokens"))
+        .or_else(|| value.get("max_output_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let output_tokens = if declared_output > 0 {
+        declared_output
+    } else {
+        input_tokens
+    };
+    let cost = state
+        .policy
+        .pricing()
+        .estimate(provider, model, input_tokens, output_tokens);
+    if cost.matched_pricing {
+        cost.total_usd
+    } else {
+        0.0
+    }
+}
+
 async fn read_limited(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -247,6 +282,39 @@ async fn proxy_handler(
                 "remaining_usd": budget.remaining_usd
             })),
         );
+    }
+
+    // Hard per-call spend cap (before any upstream spend).
+    if let Some(model) = model_req.as_deref() {
+        let estimated = estimate_single_call_usd(&state, &provider, &body_bytes, model);
+        if !state.policy.check_single_call(estimated) {
+            let max = state.policy.config().budget.max_single_call_usd;
+            append_and_publish(
+                &state,
+                NewEvent::new(&state.session_id, "llm_blocked")
+                    .provider(provider.clone())
+                    .model(model.to_string())
+                    .decision("block")
+                    .payload(json!({
+                        "code": "BLACKBOX_SINGLE_CALL_CAP",
+                        "provider": provider,
+                        "path": path,
+                        "estimated_usd": estimated,
+                        "max_single_call_usd": max
+                    })),
+            );
+            return error_response(
+                StatusCode::PAYMENT_REQUIRED,
+                "BLACKBOX_SINGLE_CALL_CAP",
+                format!(
+                    "Estimated single-call cost ${estimated:.4} exceeds max_single_call_usd ${max:.4}."
+                ),
+                Some(json!({
+                    "estimated_usd": estimated,
+                    "max_single_call_usd": max
+                })),
+            );
+        }
     }
 
     // Circuit breaker (consecutive upstream failures).
