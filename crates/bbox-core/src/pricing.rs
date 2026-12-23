@@ -85,11 +85,11 @@ impl PricingTable {
             PricingEntry::new("xai", "grok-3-mini", 0.30, 0.50),
             PricingEntry::new("xai", "grok-3", 3.00, 15.00),
             PricingEntry::new("xai", "grok-2", 2.00, 10.00),
-            // DeepSeek
-            PricingEntry::new("deepseek", "deepseek-reasoner", 0.55, 2.19),
-            PricingEntry::new("deepseek", "deepseek-r1", 0.55, 2.19),
-            PricingEntry::new("deepseek", "deepseek-chat", 0.27, 1.10),
-            PricingEntry::new("deepseek", "deepseek-v3", 0.27, 1.10),
+            // DeepSeek (also served through OpenAI-compatible harness routes)
+            PricingEntry::new("*", "deepseek-reasoner", 0.55, 2.19),
+            PricingEntry::new("*", "deepseek-r1", 0.55, 2.19),
+            PricingEntry::new("*", "deepseek-chat", 0.27, 1.10),
+            PricingEntry::new("*", "deepseek-v3", 0.27, 1.10),
             // AWS Bedrock (provider-matched or any provider with the vendor prefix)
             PricingEntry::new("bedrock", "anthropic.claude-sonnet-4", 3.00, 15.00),
             PricingEntry::new("bedrock", "anthropic.claude-opus-4", 15.00, 75.00),
@@ -136,9 +136,19 @@ impl PricingTable {
         let provider_l = provider.trim().to_ascii_lowercase();
         let model_l = model.trim().to_ascii_lowercase();
         let mut matched = None;
+        // OpenRouter model ids are vendor-prefixed (`openai/gpt-4o`,
+        // `anthropic/claude-sonnet-4`); try the vendor as the provider.
+        let vendor_provider = if provider_l == "openrouter" {
+            model_l.split('/').next().map(|s| s.to_string())
+        } else {
+            None
+        };
         for entry in &self.entries {
             let ep = entry.provider.trim().to_ascii_lowercase();
-            let provider_ok = ep.is_empty() || ep == "*" || ep == provider_l;
+            let provider_ok = ep.is_empty()
+                || ep == "*"
+                || ep == provider_l
+                || vendor_provider.as_deref() == Some(ep.as_str());
             if !provider_ok {
                 continue;
             }
@@ -215,6 +225,22 @@ mod tests {
         let c = table.estimate("openai", "mystery-model", 1_000_000, 1_000_000);
         assert!(!c.matched_pricing);
         assert!((c.total_usd - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn deepseek_and_openrouter_models_match_their_routes() {
+        let table = PricingTable::builtin();
+        // DeepSeek harness routes through the OpenAI-compatible provider.
+        let ds = table.estimate("openai", "deepseek-chat", 1_000_000, 1_000_000);
+        assert!(ds.matched_pricing);
+        assert!((ds.total_usd - 1.37).abs() < 1e-12);
+        // OpenRouter uses vendor-prefixed model ids.
+        let or = table.estimate("openrouter", "openai/gpt-4o", 1_000_000, 0);
+        assert!(or.matched_pricing);
+        assert!((or.total_usd - 2.50).abs() < 1e-12);
+        let anthropic = table.estimate("openrouter", "anthropic/claude-sonnet-4", 1_000_000, 0);
+        assert!(anthropic.matched_pricing);
+        assert!((anthropic.total_usd - 3.0).abs() < 1e-12);
     }
 
     #[test]

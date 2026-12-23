@@ -457,15 +457,16 @@ async fn proxy_handler(
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(chunk) => {
-                        parser.feed(&chunk);
                         let (out, reds) =
                             redactor.push(&chunk, |s| task_state.policy.redact_text(s));
                         response_redactions.extend(reds);
-                        if !out.is_empty()
-                            && client_open
-                            && tx.send(Ok(Bytes::from(out))).await.is_err()
-                        {
-                            client_open = false;
+                        if !out.is_empty() {
+                            // Parse only the redacted bytes so raw secrets can
+                            // never reach the ledger preview/tool-call fields.
+                            parser.feed(&out);
+                            if client_open && tx.send(Ok(Bytes::from(out))).await.is_err() {
+                                client_open = false;
+                            }
                         }
                     }
                     Err(e) => {
@@ -477,8 +478,11 @@ async fn proxy_handler(
             parser.finish();
             let (tail, reds) = redactor.finish(|s| task_state.policy.redact_text(s));
             response_redactions.extend(reds);
-            if !tail.is_empty() && client_open {
-                let _ = tx.send(Ok(Bytes::from(tail))).await;
+            if !tail.is_empty() {
+                parser.feed(&tail);
+                if client_open {
+                    let _ = tx.send(Ok(Bytes::from(tail))).await;
+                }
             }
 
             let total_reds = req_reds_count + response_redactions.len();

@@ -361,3 +361,56 @@ fn mcp_shim_approval_gate_allow_once_then_deny_and_halt() {
     assert!(events[1].payload_json.contains("\"outcome\":\"denied\""));
     assert!(ledger.verify_chain(sid).unwrap().valid);
 }
+
+#[test]
+fn mcp_shim_refuses_tool_calls_after_deny_and_halt() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let mut config = PolicyConfig::preset("balanced").unwrap();
+    config.loop_breaker.max_identical_tool_calls = 0;
+    config.loop_breaker.max_consecutive_errors = 0;
+    config.approvals.timeout_secs = 30;
+    let policy = write_policy(tmp.path(), "halt.yaml", &config);
+    let sid = "s_shim_halt_enforcement";
+
+    let mut shim = Shim::spawn(&home, &ws, sid, &policy);
+    shim.initialize();
+    shim.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "shell.exec", "arguments": { "command": "rm -rf ./sandbox-prod" } }
+    }));
+    let ledger = Ledger::open(&home).unwrap();
+    let approval = wait_pending(&ledger, sid);
+    let deny_out = Command::new(bin())
+        .args([
+            "approve",
+            &approval.id,
+            "--deny",
+            "--halt",
+            "--actor",
+            "test",
+        ])
+        .env("BBOX_HOME", &home)
+        .output()
+        .expect("bbox approve deny");
+    assert!(deny_out.status.success());
+    let resp = shim.read_response(2);
+    assert_eq!(resp["error"]["code"], -32002, "{resp}");
+
+    // The halted session must reject subsequent tool calls instead of
+    // forwarding them to the wrapped MCP server.
+    let resp = shim.call_tool(3, "echo", json!({ "value": "after halt" }));
+    assert_eq!(resp["error"]["code"], -32004, "{resp}");
+    assert_eq!(resp["error"]["message"], "BLACKBOX_SESSION_HALTED");
+    shim.finish();
+
+    let events = ledger.list_events(sid, None).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events[1].payload_json.contains("BLACKBOX_SESSION_HALTED"));
+    assert_eq!(events[1].decision, "block");
+    assert!(ledger.verify_chain(sid).unwrap().valid);
+}

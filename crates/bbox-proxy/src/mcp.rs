@@ -29,6 +29,8 @@ pub const ERR_POLICY_BLOCK: i64 = -32001;
 pub const ERR_APPROVAL_DENIED: i64 = -32002;
 /// JSON-RPC error code: loop breaker / circuit breaker tripped.
 pub const ERR_LOOP_DETECTED: i64 = -32003;
+/// JSON-RPC error code: session halted by an operator (Deny & Halt).
+pub const ERR_SESSION_HALTED: i64 = -32004;
 
 /// Options for [`run_mcp_shim`].
 #[derive(Debug, Clone)]
@@ -68,9 +70,13 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// Serialize tool arguments after DLP redaction (never store raw secrets).
 /// Returns the redacted JSON value plus a bounded compact string for previews.
+///
+/// Persistence is always redacted regardless of the configured DLP mode:
+/// the ledger invariant forbids storing raw secrets, including in `observe`
+/// mode where egress redaction is intentionally disabled.
 fn safe_args(engine: &PolicyEngine, args: &Value) -> (Value, String) {
     let raw = serde_json::to_string(args).unwrap_or_else(|_| "null".to_string());
-    let (safe_text, _) = engine.redact_text_forced(&raw, false);
+    let (safe_text, _) = engine.redact_text_forced(&raw, true);
     let bounded = truncate_chars(&safe_text.replace('\n', " "), 4000);
     let value = serde_json::from_str::<Value>(&safe_text)
         .unwrap_or_else(|_| Value::String(bounded.clone()));
@@ -185,6 +191,39 @@ impl ShimContext {
         };
 
         let (safe_args_value, safe_args_text) = safe_args(&self.engine, &arguments);
+
+        // A prior Deny & Halt is terminal for this session: refuse to forward
+        // any further tool/resource calls, mirroring the LLM proxy behavior.
+        if self
+            .ledger
+            .session_halted(&self.session_id)
+            .unwrap_or(false)
+        {
+            self.log_event(
+                NewEvent::new(self.session_id.as_str(), "tool_call")
+                    .tool_name(tool_name.clone())
+                    .decision("block")
+                    .payload(json!({
+                        "reason": "session_halted",
+                        "tool": tool_name,
+                        "arguments": safe_args_value,
+                        "outcome": "blocked",
+                        "error_code": "BLACKBOX_SESSION_HALTED"
+                    })),
+            );
+            let err = jsonrpc_error(
+                id,
+                ERR_SESSION_HALTED,
+                "BLACKBOX_SESSION_HALTED",
+                json!({
+                    "reason": "Session was halted by an operator (Deny & Halt). Start a new session to continue.",
+                    "tool": tool_name,
+                    "session_id": self.session_id
+                }),
+            );
+            self.write_stdout(&err).await?;
+            return Ok(());
+        }
 
         // (a) Loop breaker: identical repeated calls / sticky tripped state.
         let loop_status = self

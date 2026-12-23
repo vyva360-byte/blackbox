@@ -100,3 +100,33 @@ fn baseline_respects_gitignore_blackboxignore_skip_dirs_and_limits() {
     assert!(ws.join("secret.local").exists());
     assert!(ws.join("node_modules/pkg/index.js").exists());
 }
+
+#[test]
+fn rewind_restores_a_tracked_file_that_grew_past_the_size_limit() {
+    let env = TestEnv::new();
+    let ws = env.ws.path();
+    let config = SnapshotConfig {
+        max_file_bytes: 1024,
+        extra_ignore: vec![],
+    };
+    let engine = env.engine_with(config);
+
+    // Starts under the limit, so it is part of the protected baseline.
+    write_file(ws, "grow.txt", "small baseline\n");
+    engine.begin_session().expect("begin");
+
+    // The agent balloons it past `max_file_bytes` during the session.
+    write_file(ws, "grow.txt", &"y".repeat(8192));
+    engine.refresh().expect("refresh");
+    let rewind = engine.rewind(None, false).expect("rewind");
+
+    assert!(rewind.workspace_clean);
+    // The oversized file is absent from the scan, so rewind reports it as
+    // recreated rather than restored; either counter proves it was recovered.
+    assert_eq!(rewind.restored + rewind.recreated, 1);
+    assert_eq!(
+        fs::read_to_string(ws.join("grow.txt")).unwrap(),
+        "small baseline\n",
+        "tracked file must be restored even after growing past max_file_bytes"
+    );
+}
