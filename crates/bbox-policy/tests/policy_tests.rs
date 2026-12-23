@@ -1506,3 +1506,36 @@ fn fixture_runner_reports_mismatches_and_rejects_empty() {
     .unwrap();
     assert!(report.passed, "{report:?}");
 }
+
+#[tokio::test]
+async fn approval_timeout_can_fail_open_when_policy_opts_out() {
+    let fx = approval_fixture();
+    let manager = ApprovalManager::new(fx.ledger.clone(), Duration::from_secs(30))
+        .with_poll_interval(Duration::from_millis(10))
+        .with_fail_closed(false);
+    let request = manager
+        .request_with_timeout(
+            "s_appr",
+            "shell.exec",
+            "rm -rf ./prod",
+            "Destructive",
+            "{}",
+            Some("destructive_shell_gate"),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap();
+
+    let outcome = manager.wait(&request.id).await.unwrap();
+    assert!(
+        !outcome.timed_out,
+        "fail-open must not report a closed timeout"
+    );
+    assert_eq!(outcome.decision, Some(ApprovalDecision::AllowOnce));
+    assert_eq!(outcome.approval.status, "approved");
+    assert_eq!(outcome.approval.decision.as_deref(), Some("allow_once"));
+    assert_eq!(
+        outcome.approval.decided_by.as_deref(),
+        Some("timeout-fail-open")
+    );
+    assert!(manager.pending(None).unwrap().is_empty());
+}

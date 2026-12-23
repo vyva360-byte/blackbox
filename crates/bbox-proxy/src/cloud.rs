@@ -172,8 +172,9 @@ pub async fn dispatch_approval(cfg: CloudConfig, approval: Approval, ledger: Arc
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("blackbox-cloud");
             let actor_label = format!("cloud:{actor}");
+            let halt = state.get("halt").and_then(Value::as_bool).unwrap_or(false);
             // Ignore conflict/not-found: local UI or CLI may have decided first.
-            let _ = ledger.decide_approval(&approval.id, decision, &actor_label, false);
+            let _ = ledger.decide_approval(&approval.id, decision, &actor_label, halt);
             return;
         }
         // Pending after long-poll window: loop and check local state again.

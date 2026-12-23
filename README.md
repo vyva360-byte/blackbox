@@ -18,9 +18,10 @@ any MCP server · any CLI command**.
 
 ![BLACKBOX rescue demo](docs/demo.gif)
 
-> The rescue GIF is a placeholder until recorded. Render it from the repository root with
+> The rescue GIF above is a real terminal capture of the deterministic rogue-agent demo
+> recorded with `vhs docs/demo.tape` on the AWS build box. Reproduce it with
 > `vhs docs/demo.tape` (requires [VHS](https://github.com/charmbracelet/vhs), `pwsh`, Node 18+, and a
-> built `bbox` binary). The demo it records is real:
+> built `bbox` binary), or run the underlying demo directly:
 > `pwsh -File ./examples/demo-rogue-agent/run-demo.ps1`.
 
 ## The 20-second pitch

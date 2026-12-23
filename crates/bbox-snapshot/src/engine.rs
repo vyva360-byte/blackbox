@@ -273,6 +273,9 @@ impl SnapshotEngine {
         paths.extend(scan.files.keys().cloned());
 
         for path in paths {
+            // A tracked baseline path must not be treated as deleted just
+            // because it grew past `max_file_bytes` (the scan cannot hash it).
+            // Rewind still restores it from its baseline blob.
             if scan.skipped_large_paths.contains(&path) {
                 continue;
             }
@@ -606,7 +609,7 @@ impl SnapshotEngine {
         paths.extend(scan.files.keys().cloned());
 
         for path in paths {
-            if scan.skipped_large_paths.contains(&path) {
+            if scan.skipped_large_paths.contains(&path) && !targets.contains_key(&path) {
                 continue;
             }
             let target = targets.get(&path).cloned().unwrap_or(TargetState::Absent);
@@ -727,8 +730,10 @@ impl SnapshotEngine {
         paths.extend(scan.files.keys().cloned());
 
         for path in paths {
-            if scan.skipped_large_paths.contains(&path) {
-                // Files above `max_file_bytes` are outside snapshot policy; never touch them.
+            // Skip oversized files only when they are NOT part of the
+            // baseline. A tracked file that grows past `max_file_bytes` during
+            // the session must still be restorable to its small baseline blob.
+            if scan.skipped_large_paths.contains(&path) && !targets.contains_key(&path) {
                 continue;
             }
             let target = targets.get(&path).cloned().unwrap_or(TargetState::Absent);
@@ -935,7 +940,24 @@ impl SnapshotEngine {
         let scan = scan_workspace(&self.workspace_root, &self.config)?;
         for (path, target) in targets {
             if scan.skipped_large_paths.contains(path) {
-                return Ok(false);
+                // A tracked target that is now oversized must still match its
+                // baseline; report it as clean only after verifying the hash.
+                match target {
+                    TargetState::Present { sha256, mode } => {
+                        let abs = self.workspace_path(path)?;
+                        let matches = std::fs::metadata(&abs)
+                            .ok()
+                            .filter(|m| m.len() <= self.config.max_file_bytes)
+                            .and_then(|_| bbox_core::sha256_file(&abs).ok())
+                            .is_some_and(|actual| &actual == sha256);
+                        if !matches {
+                            return Ok(false);
+                        }
+                        let _ = mode;
+                    }
+                    TargetState::Absent => return Ok(false),
+                }
+                continue;
             }
             match target {
                 TargetState::Present { sha256, mode } => match scan.files.get(path) {

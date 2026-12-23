@@ -573,3 +573,136 @@ async fn tool_call_deltas_are_recorded() {
     assert_eq!(event.tokens_out, 20);
     let _ = PolicyAction::Allow; // keep the shared type import used
 }
+
+// ---------------------------------------------------------------------------
+// 8. Streaming response DLP must protect the ledger too
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SecretStreamMock;
+
+async fn secret_sse_handler(State(_mock): State<SecretStreamMock>) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        // Split the secret across two TCP chunks to prove event-boundary
+        // redaction, then a usage chunk.
+        let part1 = "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"leaked sk_live_DE";
+        let part2 =
+            "MO_DO_NOT_USE_998877 and AKIAIOSFODNN7EXAMPLE\"},\"finish_reason\":null}]}\n\n";
+        let _ = tx.send(Ok(Bytes::from(part1))).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tx.send(Ok(Bytes::from(part2))).await;
+        let _ = tx
+            .send(Ok(Bytes::from(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            )))
+            .await;
+        let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
+    });
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn streamed_upstream_secrets_are_redacted_before_ledger_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_mock(
+        Router::new()
+            .route("/v1/chat/completions", post(secret_sse_handler))
+            .with_state(SecretStreamMock),
+    )
+    .await;
+    let state = ProxyState::new(balanced_options(dir.path(), upstream)).unwrap();
+    let session_id = state.session_id.clone();
+    let proxy = start_proxy(state.clone()).await;
+    let http = client();
+
+    let body = json!({
+        "model": "gpt-4o",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let resp = http
+        .post(format!("{proxy}/v1/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut all = String::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+            Ok(Some(Ok(chunk))) => all.push_str(&String::from_utf8_lossy(&chunk)),
+            Ok(Some(Err(e))) => panic!("chunk error: {e}"),
+            Ok(None) => break,
+            Err(_) => panic!("stream stalled"),
+        }
+    }
+    assert!(!all.contains(FAKE_STRIPE), "raw secret leaked to client");
+    assert!(all.contains("[REDACTED:STRIPE_KEY:"), "{all}");
+
+    let event = wait_for_event(&state, "llm_call", None).await;
+    assert!(
+        event.redacted_count >= 2,
+        "redacted_count={}",
+        event.redacted_count
+    );
+    assert!(
+        !event.payload_json.contains(FAKE_STRIPE),
+        "raw Stripe key persisted in ledger payload: {}",
+        event.payload_json
+    );
+    assert!(
+        !event.payload_json.contains(FAKE_AWS),
+        "raw AWS key persisted in ledger payload: {}",
+        event.payload_json
+    );
+    assert!(
+        event.payload_json.contains("[REDACTED:STRIPE_KEY:"),
+        "{}",
+        event.payload_json
+    );
+    assert!(state.ledger.verify_chain(&session_id).unwrap().valid);
+}
+
+#[tokio::test]
+async fn single_call_cap_blocks_before_upstream_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream =
+        start_mock(Router::new().route("/v1/chat/completions", post(auto_sse_handler))).await;
+    let mut config = PolicyConfig::preset("balanced").unwrap();
+    config.budget.max_single_call_usd = 0.0001;
+    let mut options = balanced_options(dir.path(), upstream);
+    options.policy_config = Some(config);
+    let state = ProxyState::new(options).unwrap();
+    let proxy = start_proxy(state.clone()).await;
+    let http = client();
+
+    let body = json!({
+        "model": "gpt-4o",
+        "max_tokens": 100_000,
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let resp = http
+        .post(format!("{proxy}/v1/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 402);
+    let payload = read_json(resp).await;
+    assert_eq!(payload["error"]["code"], "BLACKBOX_SINGLE_CALL_CAP");
+    assert_eq!(payload["error"]["max_single_call_usd"], 0.0001);
+
+    let event = wait_for_event(&state, "llm_blocked", Some("block")).await;
+    assert!(event.payload_json.contains("BLACKBOX_SINGLE_CALL_CAP"));
+    assert!(state.ledger.verify_chain(&state.session_id).unwrap().valid);
+}

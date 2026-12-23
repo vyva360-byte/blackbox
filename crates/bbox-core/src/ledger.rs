@@ -668,13 +668,27 @@ impl Ledger {
         Ok(updated)
     }
 
-    /// Mark a pending approval as timed out (fail-closed).
+    /// Mark a pending approval as timed out (fail-closed deny).
     pub fn expire_approval(&self, id: &str, now_ms: i64) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "UPDATE approvals
              SET status = 'timed_out', decision = COALESCE(decision, 'deny'),
                  decided_by = COALESCE(decided_by, 'timeout'), decided_at_ms = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a pending approval as timed out but fail open (`allow_once`).
+    /// Only used when a policy explicitly sets `approvals.fail_closed: false`.
+    pub fn expire_approval_allow(&self, id: &str, now_ms: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE approvals
+             SET status = 'approved', decision = 'allow_once',
+                 decided_by = 'timeout-fail-open', decided_at_ms = ?2
              WHERE id = ?1 AND status = 'pending'",
             params![id, now_ms],
         )?;
