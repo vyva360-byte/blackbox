@@ -1,0 +1,22 @@
+# BLACKBOX built-in preset: observe
+# Log-only profile. Records every call and cost without blocking, pausing or
+# redacting anything. Use this to measure normal agent behavior first.
+version: 1
+profile: observe
+budget:
+  max_session_usd: 100.0
+  max_single_call_usd: 25.0
+  warn_at_percent: 80.0
+loop_breaker:
+  max_identical_tool_calls: 0
+  max_consecutive_errors: 0
+  window_secs: 60
+dlp:
+  redact_secrets: false
+  entropy_threshold: 4.5
+  min_entropy_token_len: 32
+approvals:
+  timeout_secs: 120
+  fail_closed: true
+rules: []
+pricing: []

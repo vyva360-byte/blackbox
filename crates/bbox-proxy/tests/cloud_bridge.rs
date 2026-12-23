@@ -1,0 +1,211 @@
+//! Tests for the optional cloud approval bridge against a mock HTTP server that
+//! mirrors the `blackbox-cloud` `/v1/approvals/*` API shapes.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bbox_core::{now_ms, Approval, Ledger, NewApproval};
+use bbox_proxy::cloud::{dispatch_approval, CloudConfig};
+use bytes::Bytes;
+use serde_json::{json, Value};
+
+#[derive(Clone)]
+struct CloudMock {
+    requests: Arc<Mutex<Vec<Value>>>,
+    auth_headers: Arc<Mutex<Vec<String>>>,
+    wait_calls: Arc<AtomicUsize>,
+    mode: &'static str,
+}
+
+async fn cloud_request(State(mock): State<CloudMock>, headers: HeaderMap, body: Bytes) -> Response {
+    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    *mock.auth_headers.lock().unwrap() = vec![headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()];
+    let id = value
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .unwrap_or("apr_missing")
+        .to_string();
+    mock.requests.lock().unwrap().push(value);
+    (
+        StatusCode::CREATED,
+        Json(json!({"id": id, "status": "pending", "expires_at_ms": now_ms() + 30_000})),
+    )
+        .into_response()
+}
+
+async fn cloud_wait(State(mock): State<CloudMock>, Path(id): Path<String>) -> Response {
+    let call = mock.wait_calls.fetch_add(1, Ordering::SeqCst);
+    match mock.mode {
+        "approve" if call >= 1 => Json(json!({
+            "id": id,
+            "session_id": "s_cloud",
+            "status": "approved",
+            "decision": "allow_once",
+            "decided_by": "discord:button",
+            "decided_at": now_ms(),
+            "expires_at_ms": now_ms() + 30_000
+        }))
+        .into_response(),
+        "timed_out" => Json(json!({
+            "id": id,
+            "session_id": "s_cloud",
+            "status": "timed_out",
+            "decision": "deny",
+            "decided_by": Value::Null,
+            "decided_at": now_ms(),
+            "expires_at_ms": now_ms()
+        }))
+        .into_response(),
+        _ => Json(json!({
+            "id": id,
+            "session_id": "s_cloud",
+            "status": "pending",
+            "decision": Value::Null,
+            "decided_by": Value::Null,
+            "decided_at": Value::Null,
+            "expires_at_ms": now_ms() + 30_000
+        }))
+        .into_response(),
+    }
+}
+
+async fn start_cloud_mock(mode: &'static str) -> (String, CloudMock) {
+    let mock = CloudMock {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        auth_headers: Arc::new(Mutex::new(Vec::new())),
+        wait_calls: Arc::new(AtomicUsize::new(0)),
+        mode,
+    };
+    let router = Router::new()
+        .route("/v1/approvals/request", post(cloud_request))
+        .route("/v1/approvals/{id}/wait", get(cloud_wait))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), mock)
+}
+
+fn pending_approval(id: &str, ledger: &Ledger, session_id: &str) -> Approval {
+    let ts = now_ms();
+    ledger
+        .create_approval(&NewApproval {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            ts_ms: ts,
+            expires_at_ms: ts + 30_000,
+            tool_name: "shell.exec".to_string(),
+            summary: "shell.exec {\"command\":\"rm -rf ./sandbox-prod\"}".to_string(),
+            risk_reason: "Destructive or irreversible shell command".to_string(),
+            payload_json: "{\"command\":\"rm -rf ./sandbox-prod\"}".to_string(),
+            rule_name: Some("destructive_shell_gate".to_string()),
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cloud_decision_is_mirrored_to_local_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path()).unwrap());
+    ledger
+        .create_session("s_cloud", "mock", "/tmp", "hash", Some(now_ms()))
+        .unwrap();
+    let approval = pending_approval("apr_cloud_ok", &ledger, "s_cloud");
+
+    let (base_url, mock) = start_cloud_mock("approve").await;
+    let cfg = CloudConfig {
+        base_url,
+        token: "test-token".to_string(),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        dispatch_approval(cfg, approval.clone(), ledger.clone()),
+    )
+    .await
+    .expect("dispatch_approval timed out");
+
+    let local = ledger.get_approval("apr_cloud_ok").unwrap().unwrap();
+    assert_eq!(local.status, "approved");
+    assert_eq!(local.decision.as_deref(), Some("allow_once"));
+    assert_eq!(local.decided_by.as_deref(), Some("cloud:discord:button"));
+    assert!(local.decided_at_ms.is_some());
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert_eq!(sent["approval_id"], "apr_cloud_ok");
+    assert_eq!(sent["session_id"], "s_cloud");
+    assert_eq!(sent["tool_name"], "shell.exec");
+    assert_eq!(sent["rule_name"], "destructive_shell_gate");
+    assert_eq!(sent["requested_by"], "blackbox-cli");
+    assert_eq!(sent["summary"], approval.summary);
+    assert_eq!(sent["payload_json"], approval.payload_json);
+    assert_eq!(sent["risk_reason"], approval.risk_reason);
+    assert_eq!(sent["expires_at_ms"], approval.expires_at_ms);
+    assert_eq!(mock.auth_headers.lock().unwrap()[0], "Bearer test-token");
+    assert!(mock.wait_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn cloud_timeout_fails_closed_and_denies_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path()).unwrap());
+    ledger
+        .create_session("s_cloud", "mock", "/tmp", "hash", Some(now_ms()))
+        .unwrap();
+    let approval = pending_approval("apr_cloud_to", &ledger, "s_cloud");
+
+    let (base_url, mock) = start_cloud_mock("timed_out").await;
+    let cfg = CloudConfig {
+        base_url,
+        token: "test-token".to_string(),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        dispatch_approval(cfg, approval, ledger.clone()),
+    )
+    .await
+    .expect("dispatch_approval timed out");
+
+    let local = ledger.get_approval("apr_cloud_to").unwrap().unwrap();
+    assert_eq!(local.status, "denied");
+    assert_eq!(local.decision.as_deref(), Some("deny"));
+    assert_eq!(local.decided_by.as_deref(), Some("cloud:blackbox-cloud"));
+    assert_eq!(mock.wait_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cloud_dispatch_skips_already_decided_or_expired_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path()).unwrap());
+    ledger
+        .create_session("s_cloud", "mock", "/tmp", "hash", Some(now_ms()))
+        .unwrap();
+    let approval = pending_approval("apr_cloud_skip", &ledger, "s_cloud");
+    ledger
+        .decide_approval("apr_cloud_skip", "deny", "local-ui", false)
+        .unwrap();
+
+    let (base_url, mock) = start_cloud_mock("approve").await;
+    let cfg = CloudConfig {
+        base_url,
+        token: "test-token".to_string(),
+    };
+    dispatch_approval(cfg, approval, ledger.clone()).await;
+    assert!(mock.requests.lock().unwrap().is_empty());
+    assert_eq!(mock.wait_calls.load(Ordering::SeqCst), 0);
+    let local = ledger.get_approval("apr_cloud_skip").unwrap().unwrap();
+    assert_eq!(local.decided_by.as_deref(), Some("local-ui"));
+}

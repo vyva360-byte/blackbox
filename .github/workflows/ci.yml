@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run verification gate (fmt, clippy -D warnings, tests, licenses, bbox --version)
+        shell: pwsh
+        run: ./scripts/verify.ps1
+
+  smoke-and-bench:
+    name: smoke, policy fixture, rescue demo, proxy benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js (for demo and benchmark helpers)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build release binary
+        run: cargo build --release --locked -p bbox-cli
+
+      - name: Policy fixture gate (strict policy + rogue session)
+        run: ./target/release/bbox policy test --file examples/blackbox.strict.yaml --fixture tests/fixtures/rogue_session.json
+
+      - name: Headless smoke gates with isolated BBOX_HOME
+        run: |
+          set -euo pipefail
+          export BBOX_HOME="$(mktemp -d)"
+          ./target/release/bbox doctor --verify-chain --audit-egress
+          ./target/release/bbox ui --headless-smoke
+          ./target/release/bbox proxy --port 0 --dry-run-smoke --no-ui
+
+      - name: Rewind roundtrip (10 modified, 2 deleted, 3 created)
+        shell: pwsh
+        run: ./scripts/test-rewind-ntfs.ps1
+
+      - name: Rogue-agent rescue demo
+        shell: pwsh
+        run: ./examples/demo-rogue-agent/run-demo.ps1
+
+      - name: SSE proxy latency benchmark (p95 budget < 4 ms)
+        shell: pwsh
+        run: ./scripts/bench-proxy.ps1 -NoWrite -Enforce

@@ -1,0 +1,16 @@
+Fonts embedded in the BLACKBOX Local Web Inspector
+==================================================
+
+The WOFF2 files in this folder are redistributed under the SIL Open Font
+License, Version 1.1 (https://openfontlicense.org).
+
+- JetBrains Mono (jetbrains-mono-latin-var.woff2)
+  Copyright 2020 The JetBrains Mono Project Authors
+  (https://github.com/JetBrains/JetBrainsMono)
+
+- Plus Jakarta Sans (plus-jakarta-sans-latin-var.woff2)
+  Copyright 2020 The Plus Jakarta Sans Project Authors
+  (https://github.com/tokotype/PlusJakartaSans)
+
+Both families are served from local embedded files only; the inspector makes
+no requests to Google Fonts or any other external host at runtime.

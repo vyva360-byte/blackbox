@@ -1,0 +1,21 @@
+[package]
+name = "bbox-snapshot"
+description = "Content-addressed filesystem snapshots, unified diffs and atomic rewind for BLACKBOX"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bbox-core = { path = "../bbox-core" }
+serde.workspace = true
+similar.workspace = true
+ignore.workspace = true
+notify.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,54 @@
+# BLACKBOX built-in preset: balanced (default)
+# Log everything, redact secrets before egress, cap spend and loops, and pause
+# destructive or high-blast-radius actions for human approval.
+version: 1
+profile: balanced
+budget:
+  max_session_usd: 5.0
+  max_single_call_usd: 1.5
+  warn_at_percent: 70.0
+loop_breaker:
+  max_identical_tool_calls: 4
+  max_consecutive_errors: 5
+  window_secs: 60
+dlp:
+  redact_secrets: true
+  entropy_threshold: 4.5
+  min_entropy_token_len: 32
+approvals:
+  timeout_secs: 120
+  fail_closed: true
+rules:
+  - name: destructive_shell_gate
+    command_regex: '(?i)(\brm\s+(-[a-z-]*[rf][a-z-]*\s+)+|Remove-Item\b[^\n]*-Recurse\b[^\n]*-Force\b|\bDROP\s+(TABLE|DATABASE)\b|\bTRUNCATE\s+TABLE\b|\bgit\s+push\b[^\n]*(--force\b|\s-f\b)|\bmkfs\b|\bdd\s+if=|\bformat\s+[a-z]:)'
+    action: ask_human
+    reason: 'Destructive or irreversible shell command'
+  - name: cloudflare_cli_mutations
+    command_regex: '(?i)(wrangler\s+[^\n]*\b(deploy|delete|dns|rollback|secret)\b|flarectl\s+[^\n]*\b(delete|update|create)\b|cloudflare[^\n]*\b(dns|zone|record)[^\n]*\b(delete|update|create|patch)\b|route\s?53[^\n]*(change-resource-record-sets|delete|update)|cf_api[^\n]*(DELETE|PUT|PATCH))'
+    action: ask_human
+    reason: 'Cloudflare DNS, zone, or deployment mutation'
+  - name: cloudflare_dns_api
+    domain_glob: 'api.cloudflare.com'
+    methods: [POST, PUT, PATCH, DELETE]
+    action: ask_human
+    reason: 'Cloudflare DNS/zone API write'
+  - name: stripe_billing_mutations
+    domain_glob: '*stripe.com'
+    methods: [POST, PUT, PATCH, DELETE]
+    action: ask_human
+    reason: 'Billing provider write (Stripe)'
+  - name: outbound_email_webhook
+    domain_glob: 'hooks.slack.com,*discord.com/api/webhooks*,api.telegram.org,api.sendgrid.com,api.mailgun.net,api.postmarkapp.com'
+    methods: [POST, PUT, PATCH]
+    action: ask_human
+    reason: 'Outbound webhook, chat, or email send'
+  - name: outbound_mail_cli
+    command_regex: '(?i)(\bsendmail\b|\bmail\s+-s\b|smtp://)'
+    action: ask_human
+    reason: 'Outbound email command'
+  - name: write_outside_workspace
+    tool_name: 'fs.write*,fs.edit*,fs.delete*,fs.move*,file.write*,write_file,edit_file,apply_patch'
+    path_outside_workspace: true
+    action: ask_human
+    reason: 'Write outside workspace root'
+pricing: []

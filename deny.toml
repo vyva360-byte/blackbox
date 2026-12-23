@@ -1,0 +1,50 @@
+# BLACKBOX clean-room license guardrails.
+# Every dependency must be permissively licensed (MIT, Apache-2.0, ISC, BSD-2/3-Clause).
+# GPL, AGPL, LGPL, PolyForm, SSPL and unknown licenses are rejected.
+#
+# Two documented additions to the permissive core list:
+# * Unicode-3.0: the `unicode-ident` crate (pulled in by Rust's own
+#   `proc-macro2` / `syn` / `quote` toolchain crates) is licensed
+#   `(MIT OR Apache-2.0) AND Unicode-3.0`. Unicode-3.0 is an OSI-approved
+#   permissive license.
+# * CC0-1.0: the `notify` crate (filesystem watcher used by bbox-snapshot) is
+#   published under CC0-1.0, a public-domain dedication with no restrictions.
+# No copyleft or source-available licenses (GPL, AGPL, LGPL, PolyForm, SSPL)
+# are allowed.
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[advisories]
+version = 2
+yanked = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

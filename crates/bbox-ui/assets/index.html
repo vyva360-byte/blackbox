@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#010207" />
+  <title>BLACKBOX — Local Flight Recorder</title>
+  <style>:root{--void:#010207;--solar:#FF8A3D;color-scheme:dark}html,body{background:#010207}</style>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="#main" aria-label="BLACKBOX Local Flight Recorder">
+      <span class="brand-orb" aria-hidden="true">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4" width="18" height="16" rx="3.2" stroke="#06070C" stroke-width="2.4"/>
+          <circle cx="12" cy="12" r="3.2" fill="#06070C"/>
+          <path d="M7 8H9M15 8H17M7 16H17" stroke="#06070C" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-line">
+          <span class="brand-title">BLACKBOX</span>
+          <span class="brand-tag">LOCAL FLIGHT RECORDER</span>
+        </span>
+        <span class="brand-sub">Agent Flight Recorder · Policy Firewall · Atomic Rewind</span>
+      </span>
+    </a>
+    <div class="topbar-badges">
+      <span class="pill mono" id="sessionPill" title="Session in view">s_------------</span>
+      <span class="pill" id="chainBadge" title="SHA-256 ledger chain integrity">CHAIN —</span>
+      <span class="pill" id="policyBadge" title="Active policy profile">POLICY —</span>
+      <span class="pill ok" id="telemetryBadge" title="No analytics, no phone-home">ZERO TELEMETRY</span>
+      <a class="gh-link" href="https://github.com/vyva360-byte/blackbox" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main class="shell" id="main">
+    <section class="overview panel" aria-label="Session overview">
+      <div class="overview-head">
+        <div class="overview-id">
+          <div class="eyebrow">
+            <span class="pulse-dot" id="liveDot" aria-hidden="true"></span>
+            <span>SESSION</span>
+            <span class="mono strong" id="ovSessionId">—</span>
+            <span class="chip" id="ovHarness">—</span>
+            <span class="chip" id="ovStatus">—</span>
+          </div>
+          <h1 class="ov-title" id="ovTitle">Flight Recorder</h1>
+          <div class="ov-workspace mono" id="ovWorkspace" title="Workspace root">—</div>
+        </div>
+        <div class="budget" aria-label="Session budget">
+          <div class="budget-top">
+            <span class="label">SESSION SPEND CAP</span>
+            <span class="mono strong" id="spendLabel">$0.00 / $5.00</span>
+          </div>
+          <div class="meter" role="progressbar" aria-label="Session spend" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="spendMeter">
+            <div class="meter-fill" id="spendFill"></div>
+          </div>
+          <div class="budget-sub">
+            <span id="budgetRemaining">— remaining</span>
+            <span class="state-tag" id="budgetState">—</span>
+          </div>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">LLM Calls</div>
+          <div class="kpi-val" id="kpiLlm">0</div>
+          <div class="kpi-sub" id="kpiTokens">0 tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Tool Calls</div>
+          <div class="kpi-val" id="kpiTools">0</div>
+          <div class="kpi-sub">intercepted &amp; logged</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">DLP Redactions</div>
+          <div class="kpi-val green" id="kpiRedact">0</div>
+          <div class="kpi-sub">secrets stopped before egress</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Ledger Events</div>
+          <div class="kpi-val" id="kpiEvents">0</div>
+          <div class="kpi-sub" id="kpiChainSub">hash-chained in SQLite WAL</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Pending Approvals</div>
+          <div class="kpi-val orange" id="kpiPending">0</div>
+          <div class="kpi-sub">awaiting human decision</div>
+        </div>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Inspector views">
+      <button class="tab active" role="tab" id="tabTimeline" data-tab="timeline" aria-selected="true" aria-controls="view-timeline">Live Timeline</button>
+      <button class="tab" role="tab" id="tabApprovals" data-tab="approvals" aria-selected="false" aria-controls="view-approvals">Approvals <span class="tab-count hidden" id="approvalsCount">0</span></button>
+      <button class="tab" role="tab" id="tabDiff" data-tab="diff" aria-selected="false" aria-controls="view-diff">Diff &amp; Rewind</button>
+      <button class="tab" role="tab" id="tabSessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions">Sessions</button>
+      <div class="tabs-right">
+        <span class="conn" id="connState" title="Live event stream connection"><span class="conn-dot" aria-hidden="true"></span><span id="connText">connecting</span></span>
+        <button class="btn ghost sm" id="refreshBtn" type="button" title="Refresh all data now">↻ Refresh</button>
+      </div>
+    </nav>
+
+    <section class="panel view active" id="view-timeline" role="tabpanel" aria-labelledby="tabTimeline">
+      <div class="view-head">
+        <div>
+          <h2>Live Timeline</h2>
+          <p class="view-sub">Every proxied LLM call and gated tool call, hash-chained into the local ledger.</p>
+        </div>
+        <div class="chips" id="eventFilters" role="group" aria-label="Filter events">
+          <button class="chip-btn active" type="button" data-filter="all">All</button>
+          <button class="chip-btn" type="button" data-filter="llm">LLM</button>
+          <button class="chip-btn" type="button" data-filter="tool">Tools</button>
+          <button class="chip-btn" type="button" data-filter="blocked">Blocked &amp; Redacted</button>
+        </div>
+      </div>
+      <div id="timelineList" class="timeline" aria-live="polite"></div>
+      <div class="empty hidden" id="timelineEmpty"></div>
+    </section>
+
+    <section class="panel view" id="view-approvals" role="tabpanel" aria-labelledby="tabApprovals">
+      <div class="view-head">
+        <div>
+          <h2>Human Approval Gates</h2>
+          <p class="view-sub">High-risk actions pause until a human signs off. Timeouts fail closed (deny).</p>
+        </div>
+        <label class="toggle"><input type="checkbox" id="allSessionsToggle" checked /> <span>Show pending from all sessions</span></label>
+      </div>
+      <div id="pendingWrap" class="approvals-wrap" aria-live="polite"></div>
+      <h3 class="subhead">Recent decisions</h3>
+      <div id="approvalHistory" class="history-list"></div>
+    </section>
+
+    <section class="panel view" id="view-diff" role="tabpanel" aria-labelledby="tabDiff">
+      <div class="view-head">
+        <div>
+          <h2>Shadow FS Diff &amp; Atomic Rewind</h2>
+          <p class="view-sub">Content-addressed pre-session blobs. Restore every touched file in one command — new files are archived, never deleted.</p>
+        </div>
+        <div class="actions">
+          <button class="btn ghost" id="diffRefreshBtn" type="button">↻ Refresh Diff</button>
+          <button class="btn danger" id="rollbackBtn" type="button">⟲ Atomic Rollback</button>
+        </div>
+      </div>
+      <div id="diffStats" class="diff-stats"></div>
+      <div id="rewindPanel" class="rewind-panel hidden" aria-live="polite"></div>
+      <div id="diffList" class="diff-list"></div>
+      <div class="empty hidden" id="diffEmpty"></div>
+    </section>
+
+    <section class="panel view" id="view-sessions" role="tabpanel" aria-labelledby="tabSessions">
+      <div class="view-head">
+        <div>
+          <h2>Sessions</h2>
+          <p class="view-sub">Every recorded session in this ledger, newest first. Select one to inspect its timeline and diff.</p>
+        </div>
+        <button class="btn ghost sm" id="selectLiveBtn" type="button">Jump to live session</button>
+      </div>
+      <div id="sessionsList" class="sessions-list" aria-live="polite"></div>
+    </section>
+
+    <footer class="foot">
+      <span>BLACKBOX <span id="footVersion">v1.0.0</span> · Apache-2.0 · Local-only · Zero telemetry</span>
+      <span class="mono foot-ledger" id="footLedger"></span>
+    </footer>
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

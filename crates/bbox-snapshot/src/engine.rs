@@ -1,0 +1,958 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bbox_core::{gen_id, now_ms, FileSnapshot, FileVersion, Ledger};
+use notify::{RecursiveMode, Watcher};
+
+use crate::diff::make_file_diff;
+use crate::error::SnapshotError;
+use crate::retry::{is_cross_device, lock_message, retry_io, DEFAULT_FS_ATTEMPTS};
+use crate::scan::{read_blob, rel_to_pathbuf, scan_workspace, store_blob_from_file, ScanResult};
+use crate::types::{
+    BaselineReport, DiffStats, RefreshReport, RewindAction, RewindReport, SessionDiff,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetState {
+    Present { sha256: String, mode: Option<i64> },
+    Absent,
+}
+
+/// Configuration for the snapshot engine.
+#[derive(Debug, Clone)]
+pub struct SnapshotConfig {
+    /// Files larger than this many bytes are skipped and never snapshotted.
+    pub max_file_bytes: u64,
+    /// Extra file/dir name patterns (supports `*` and `?`) ignored everywhere.
+    pub extra_ignore: Vec<String>,
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 50 * 1024 * 1024,
+            extra_ignore: Vec::new(),
+        }
+    }
+}
+
+/// Handle to a running filesystem watcher thread. Stops and joins on drop.
+pub struct WatcherHandle {
+    stop: Arc<AtomicBool>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WatcherHandle {
+    /// Stop watching and wait for the watcher thread to exit.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let handle = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(unix)]
+fn apply_mode(path: &Path, mode: Option<i64>) -> Result<(), SnapshotError> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(m) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode((m & 0o7777) as u32))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_mode(_path: &Path, _mode: Option<i64>) -> Result<(), SnapshotError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn mode_matches(current: i64, target: Option<i64>) -> bool {
+    match target {
+        Some(m) => (current & 0o7777) == (m & 0o7777),
+        None => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn mode_matches(_current: i64, _target: Option<i64>) -> bool {
+    true
+}
+
+/// Content-addressed shadow filesystem engine for one session.
+///
+/// `begin_session` records a baseline manifest (with blobs), `refresh` captures
+/// changes, `diff` compares the workspace against the baseline or a step, and
+/// `rewind` restores files atomically while moving newly created files to a
+/// recoverable trash folder under `<home>/rewound/<session-id>/`.
+pub struct SnapshotEngine {
+    home: PathBuf,
+    workspace_root: PathBuf,
+    ledger: Arc<Ledger>,
+    session_id: String,
+    config: SnapshotConfig,
+    op_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for SnapshotEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotEngine")
+            .field("home", &self.home)
+            .field("workspace_root", &self.workspace_root)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+impl SnapshotEngine {
+    /// Create an engine for `workspace_root` backed by the blob store under `home`.
+    pub fn new(
+        home: &Path,
+        workspace_root: &Path,
+        ledger: Arc<Ledger>,
+        session_id: &str,
+        config: SnapshotConfig,
+    ) -> Result<Self, SnapshotError> {
+        Ok(Self {
+            home: home.to_path_buf(),
+            workspace_root: workspace_root.to_path_buf(),
+            ledger,
+            session_id: session_id.to_string(),
+            config,
+            op_lock: Mutex::new(()),
+        })
+    }
+
+    /// Create an engine with the default [`SnapshotConfig`].
+    pub fn open(
+        home: &Path,
+        workspace_root: &Path,
+        ledger: Arc<Ledger>,
+        session_id: &str,
+    ) -> Result<Self, SnapshotError> {
+        Self::new(
+            home,
+            workspace_root,
+            ledger,
+            session_id,
+            SnapshotConfig::default(),
+        )
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn config(&self) -> &SnapshotConfig {
+        &self.config
+    }
+
+    /// Content-addressed blob store: `<home>/blobs`.
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.home.join("blobs")
+    }
+
+    /// Recoverable trash folder for this session: `<home>/rewound/<session-id>`.
+    pub fn rewound_dir(&self) -> PathBuf {
+        self.home.join("rewound").join(&self.session_id)
+    }
+
+    fn lock_op(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn workspace_path(&self, rel: &str) -> Result<PathBuf, SnapshotError> {
+        Ok(self.workspace_root.join(rel_to_pathbuf(rel)?))
+    }
+
+    /// Record the pre-session baseline manifest and store baseline blobs.
+    ///
+    /// Idempotent: calling it again after a baseline exists returns the existing
+    /// tracked-file count without overwriting baseline rows or versions.
+    pub fn begin_session(&self) -> Result<BaselineReport, SnapshotError> {
+        let _guard = self.lock_op();
+        let started = Instant::now();
+        let scan = scan_workspace(&self.workspace_root, &self.config)?;
+        let existing = self.ledger.list_file_snapshots(&self.session_id)?;
+        if !existing.is_empty() {
+            return Ok(BaselineReport {
+                tracked_files: existing.len(),
+                blobs_stored: 0,
+                skipped_large: scan.skipped_large,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        let baseline_ts = now_ms();
+        let mut blobs_new = 0usize;
+        let mut tracked_files = 0usize;
+        for file in scan.files.values() {
+            let Some((actual_sha, stored)) = store_blob_from_file(&self.home, &file.abs_path)?
+            else {
+                continue;
+            };
+            if stored {
+                blobs_new += 1;
+            }
+            let snap = FileSnapshot {
+                session_id: self.session_id.clone(),
+                path: file.path.clone(),
+                state_before: "present".to_string(),
+                sha256_before: Some(actual_sha.clone()),
+                mode_before: Some(file.mode),
+                state_after: None,
+                sha256_after: None,
+                captured_at: baseline_ts,
+            };
+            self.ledger.upsert_file_snapshot(&snap)?;
+            let version = FileVersion {
+                session_id: self.session_id.clone(),
+                path: file.path.clone(),
+                ts_ms: baseline_ts,
+                state: "baseline".to_string(),
+                sha256: Some(actual_sha),
+                mode: Some(file.mode),
+            };
+            self.ledger.insert_file_version(&version)?;
+            tracked_files += 1;
+        }
+
+        Ok(BaselineReport {
+            tracked_files,
+            blobs_stored: blobs_new,
+            skipped_large: scan.skipped_large,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Capture workspace changes since the last refresh / baseline.
+    pub fn refresh(&self) -> Result<RefreshReport, SnapshotError> {
+        let _guard = self.lock_op();
+        let (report, _scan) = self.refresh_locked()?;
+        Ok(report)
+    }
+
+    fn refresh_locked(&self) -> Result<(RefreshReport, ScanResult), SnapshotError> {
+        let scan = scan_workspace(&self.workspace_root, &self.config)?;
+        let snapshots: BTreeMap<String, FileSnapshot> = self
+            .ledger
+            .list_file_snapshots(&self.session_id)?
+            .into_iter()
+            .map(|s| (s.path.clone(), s))
+            .collect();
+        let mut latest: BTreeMap<String, FileVersion> = BTreeMap::new();
+        for v in self.ledger.list_file_versions(&self.session_id)? {
+            latest.insert(v.path.clone(), v);
+        }
+
+        let base_ts = now_ms();
+        let mut report = RefreshReport::default();
+        let mut paths: BTreeSet<String> = snapshots.keys().cloned().collect();
+        paths.extend(scan.files.keys().cloned());
+
+        for path in paths {
+            if scan.skipped_large_paths.contains(&path) {
+                continue;
+            }
+            let snap_opt = snapshots.get(&path);
+            let latest_v = latest.get(&path);
+            let current = scan.files.get(&path);
+
+            match current {
+                Some(cur) => {
+                    let (prev_present, prev_sha): (bool, Option<&str>) = match latest_v {
+                        Some(v) => match v.state.as_str() {
+                            "baseline" | "present" => (true, v.sha256.as_deref()),
+                            "absent" => (false, None),
+                            _ => (false, None),
+                        },
+                        None => match snap_opt {
+                            Some(s) => (
+                                s.state_before == "present"
+                                    || s.state_after.as_deref() == Some("present"),
+                                s.sha256_after.as_deref().or(s.sha256_before.as_deref()),
+                            ),
+                            None => (false, None),
+                        },
+                    };
+
+                    match snap_opt {
+                        None => {
+                            // File created during the session.
+                            let Some((sha, _stored)) =
+                                store_blob_from_file(&self.home, &cur.abs_path)?
+                            else {
+                                continue;
+                            };
+                            let snap = FileSnapshot {
+                                session_id: self.session_id.clone(),
+                                path: path.clone(),
+                                state_before: "absent".to_string(),
+                                sha256_before: None,
+                                mode_before: None,
+                                state_after: Some("present".to_string()),
+                                sha256_after: Some(sha.clone()),
+                                captured_at: base_ts,
+                            };
+                            self.ledger.upsert_file_snapshot(&snap)?;
+                            let ts = latest_v
+                                .map(|v| base_ts.max(v.ts_ms + 1))
+                                .unwrap_or(base_ts);
+                            let version = FileVersion {
+                                session_id: self.session_id.clone(),
+                                path: path.clone(),
+                                ts_ms: ts,
+                                state: "present".to_string(),
+                                sha256: Some(sha),
+                                mode: Some(cur.mode),
+                            };
+                            self.ledger.insert_file_version(&version)?;
+                            report.added += 1;
+                        }
+                        Some(snap) => {
+                            if prev_present && prev_sha == Some(cur.sha256.as_str()) {
+                                if snap.state_after.as_deref() != Some("present")
+                                    || snap.sha256_after.as_deref() != Some(cur.sha256.as_str())
+                                {
+                                    self.ledger.update_file_snapshot_after(
+                                        &self.session_id,
+                                        &path,
+                                        "present",
+                                        Some(&cur.sha256),
+                                    )?;
+                                }
+                                report.unchanged += 1;
+                            } else {
+                                let Some((sha, _stored)) =
+                                    store_blob_from_file(&self.home, &cur.abs_path)?
+                                else {
+                                    continue;
+                                };
+                                let ts = latest_v
+                                    .map(|v| base_ts.max(v.ts_ms + 1))
+                                    .unwrap_or(base_ts);
+                                let version = FileVersion {
+                                    session_id: self.session_id.clone(),
+                                    path: path.clone(),
+                                    ts_ms: ts,
+                                    state: "present".to_string(),
+                                    sha256: Some(sha.clone()),
+                                    mode: Some(cur.mode),
+                                };
+                                self.ledger.insert_file_version(&version)?;
+                                self.ledger.update_file_snapshot_after(
+                                    &self.session_id,
+                                    &path,
+                                    "present",
+                                    Some(&sha),
+                                )?;
+                                report.modified += 1;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let Some(snap) = snap_opt else {
+                        continue;
+                    };
+                    let prev_absent = matches!(latest_v.map(|v| v.state.as_str()), Some("absent"));
+                    if prev_absent {
+                        if snap.state_after.as_deref() != Some("absent") {
+                            self.ledger.update_file_snapshot_after(
+                                &self.session_id,
+                                &path,
+                                "absent",
+                                None,
+                            )?;
+                        }
+                        report.unchanged += 1;
+                    } else {
+                        let ts = latest_v
+                            .map(|v| base_ts.max(v.ts_ms + 1))
+                            .unwrap_or(base_ts);
+                        let version = FileVersion {
+                            session_id: self.session_id.clone(),
+                            path: path.clone(),
+                            ts_ms: ts,
+                            state: "absent".to_string(),
+                            sha256: None,
+                            mode: None,
+                        };
+                        self.ledger.insert_file_version(&version)?;
+                        self.ledger.update_file_snapshot_after(
+                            &self.session_id,
+                            &path,
+                            "absent",
+                            None,
+                        )?;
+                        report.deleted += 1;
+                    }
+                }
+            }
+        }
+
+        Ok((report, scan))
+    }
+
+    /// Start a debounced filesystem watcher that calls `refresh()` on changes.
+    pub fn start_watcher(self: &Arc<Self>) -> Result<WatcherHandle, SnapshotError> {
+        let root = self.workspace_root.clone();
+        if !root.exists() {
+            return Err(SnapshotError::Invalid(format!(
+                "workspace root does not exist: {}",
+                root.display()
+            )));
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        })
+        .map_err(|e| SnapshotError::Notify(e.to_string()))?;
+        watcher
+            .watch(&root, RecursiveMode::Recursive)
+            .map_err(|e| SnapshotError::Notify(e.to_string()))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let engine = Arc::clone(self);
+        let join = std::thread::Builder::new()
+            .name("bbox-watcher".to_string())
+            .spawn(move || {
+                let _watcher = watcher;
+                let quiet = Duration::from_millis(150);
+                let max_wait = Duration::from_millis(600);
+                loop {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(_) => {
+                            let first = Instant::now();
+                            let mut deadline = Instant::now() + quiet;
+                            loop {
+                                if stop_thread.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let now = Instant::now();
+                                let hard_stop = first + max_wait;
+                                let end = if deadline < hard_stop {
+                                    deadline
+                                } else {
+                                    hard_stop
+                                };
+                                if now >= end {
+                                    break;
+                                }
+                                match rx.recv_timeout(end - now) {
+                                    Ok(_) => deadline = Instant::now() + quiet,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                            if stop_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            // Watcher errors are intentionally swallowed: a transient
+                            // failure must never crash the wrapped agent or corrupt stdout.
+                            let _ = engine.refresh();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|e| SnapshotError::Notify(e.to_string()))?;
+
+        Ok(WatcherHandle {
+            stop,
+            join: Mutex::new(Some(join)),
+        })
+    }
+
+    fn baseline_targets(&self) -> Result<BTreeMap<String, TargetState>, SnapshotError> {
+        let mut map = BTreeMap::new();
+        for snap in self.ledger.list_file_snapshots(&self.session_id)? {
+            let state = if snap.state_before == "present" {
+                let sha = snap.sha256_before.ok_or_else(|| {
+                    SnapshotError::Invalid(format!(
+                        "baseline snapshot for {} has no sha256",
+                        snap.path
+                    ))
+                })?;
+                TargetState::Present {
+                    sha256: sha,
+                    mode: snap.mode_before,
+                }
+            } else {
+                TargetState::Absent
+            };
+            map.insert(snap.path, state);
+        }
+        Ok(map)
+    }
+
+    fn step_targets(&self, step: i64) -> Result<BTreeMap<String, TargetState>, SnapshotError> {
+        let events = self.ledger.list_events(&self.session_id, None)?;
+        let event = events.iter().find(|e| e.seq == step).ok_or_else(|| {
+            SnapshotError::Invalid(format!(
+                "event #{step} not found in session {}",
+                self.session_id
+            ))
+        })?;
+        let target_ts = event.ts_ms;
+
+        let snapshots: BTreeMap<String, FileSnapshot> = self
+            .ledger
+            .list_file_snapshots(&self.session_id)?
+            .into_iter()
+            .map(|s| (s.path.clone(), s))
+            .collect();
+        let mut by_path: BTreeMap<String, Vec<FileVersion>> = BTreeMap::new();
+        for v in self.ledger.list_file_versions(&self.session_id)? {
+            by_path.entry(v.path.clone()).or_default().push(v);
+        }
+        let mut paths: BTreeSet<String> = snapshots.keys().cloned().collect();
+        paths.extend(by_path.keys().cloned());
+
+        let mut map = BTreeMap::new();
+        for path in paths {
+            let chosen = by_path
+                .get(&path)
+                .and_then(|versions| versions.iter().rev().find(|v| v.ts_ms <= target_ts));
+            let state = match chosen {
+                Some(v) => match v.state.as_str() {
+                    "present" | "baseline" => {
+                        let sha = v.sha256.clone().ok_or_else(|| {
+                            SnapshotError::Invalid(format!(
+                                "file version for {path} is missing its sha256"
+                            ))
+                        })?;
+                        TargetState::Present {
+                            sha256: sha,
+                            mode: v.mode,
+                        }
+                    }
+                    "absent" => TargetState::Absent,
+                    other => {
+                        return Err(SnapshotError::Invalid(format!(
+                            "unknown file version state `{other}` for {path}"
+                        )));
+                    }
+                },
+                None => match snapshots.get(&path) {
+                    Some(s) if s.state_before == "present" => {
+                        let sha = s.sha256_before.clone().ok_or_else(|| {
+                            SnapshotError::Invalid(format!(
+                                "baseline snapshot for {path} has no sha256"
+                            ))
+                        })?;
+                        TargetState::Present {
+                            sha256: sha,
+                            mode: s.mode_before,
+                        }
+                    }
+                    _ => TargetState::Absent,
+                },
+            };
+            map.insert(path, state);
+        }
+        Ok(map)
+    }
+
+    fn resolve_targets(
+        &self,
+        step: Option<i64>,
+    ) -> Result<BTreeMap<String, TargetState>, SnapshotError> {
+        match step {
+            Some(seq) => self.step_targets(seq),
+            None => self.baseline_targets(),
+        }
+    }
+
+    /// Compare the current workspace against the baseline (`step = None`) or
+    /// against the recorded state as of ledger event `seq == step`.
+    pub fn diff(&self, step: Option<i64>) -> Result<SessionDiff, SnapshotError> {
+        let _guard = self.lock_op();
+        let (_report, scan) = self.refresh_locked()?;
+        let targets = self.resolve_targets(step)?;
+
+        let mut modified = Vec::new();
+        let mut created = Vec::new();
+        let mut deleted = Vec::new();
+
+        let mut paths: BTreeSet<String> = targets.keys().cloned().collect();
+        paths.extend(scan.files.keys().cloned());
+
+        for path in paths {
+            if scan.skipped_large_paths.contains(&path) {
+                continue;
+            }
+            let target = targets.get(&path).cloned().unwrap_or(TargetState::Absent);
+            let current = scan.files.get(&path);
+            match (target, current) {
+                (
+                    TargetState::Present {
+                        sha256: target_sha, ..
+                    },
+                    Some(cur),
+                ) => {
+                    if cur.sha256 == target_sha {
+                        continue;
+                    }
+                    let before = read_blob(&self.home, &target_sha)?;
+                    let after = match fs::read(&cur.abs_path) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(SnapshotError::Io(e)),
+                    };
+                    modified.push(make_file_diff(
+                        &path,
+                        "modified",
+                        Some(&before),
+                        Some(&after),
+                        Some(target_sha),
+                        Some(cur.sha256.clone()),
+                    ));
+                }
+                (TargetState::Absent, Some(cur)) => {
+                    let after = match fs::read(&cur.abs_path) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(SnapshotError::Io(e)),
+                    };
+                    created.push(make_file_diff(
+                        &path,
+                        "created",
+                        None,
+                        Some(&after),
+                        None,
+                        Some(cur.sha256.clone()),
+                    ));
+                }
+                (
+                    TargetState::Present {
+                        sha256: target_sha, ..
+                    },
+                    None,
+                ) => {
+                    let before = read_blob(&self.home, &target_sha)?;
+                    deleted.push(make_file_diff(
+                        &path,
+                        "deleted",
+                        Some(&before),
+                        None,
+                        Some(target_sha),
+                        None,
+                    ));
+                }
+                (TargetState::Absent, None) => {}
+            }
+        }
+
+        let mut stats = DiffStats {
+            modified: modified.len(),
+            created: created.len(),
+            deleted: deleted.len(),
+            additions: 0,
+            deletions: 0,
+        };
+        let mut unified = String::new();
+        for file in modified.iter().chain(created.iter()).chain(deleted.iter()) {
+            stats.additions += file.additions;
+            stats.deletions += file.deletions;
+            unified.push_str(&file.unified);
+            if !file.unified.is_empty() && !file.unified.ends_with('\n') {
+                unified.push('\n');
+            }
+        }
+
+        Ok(SessionDiff {
+            session_id: self.session_id.clone(),
+            workspace_root: self.workspace_root.to_string_lossy().to_string(),
+            modified,
+            created,
+            deleted,
+            unified,
+            stats,
+        })
+    }
+
+    /// Restore the workspace to the baseline (`step = None`) or to the state as
+    /// of ledger event `seq == step`.
+    ///
+    /// Newly created files are moved (never deleted) into the trash folder
+    /// `<home>/rewound/<session-id>/`. With `dry_run = true` nothing is touched.
+    pub fn rewind(&self, step: Option<i64>, dry_run: bool) -> Result<RewindReport, SnapshotError> {
+        let _guard = self.lock_op();
+        let started = Instant::now();
+        let (_report, scan) = self.refresh_locked()?;
+        let targets = self.resolve_targets(step)?;
+
+        let mut report = RewindReport {
+            session_id: self.session_id.clone(),
+            dry_run,
+            step,
+            restored: 0,
+            recreated: 0,
+            trashed: 0,
+            unchanged: 0,
+            duration_ms: 0,
+            actions: Vec::new(),
+            workspace_clean: false,
+        };
+
+        let mut paths: BTreeSet<String> = targets.keys().cloned().collect();
+        paths.extend(scan.files.keys().cloned());
+
+        for path in paths {
+            if scan.skipped_large_paths.contains(&path) {
+                // Files above `max_file_bytes` are outside snapshot policy; never touch them.
+                continue;
+            }
+            let target = targets.get(&path).cloned().unwrap_or(TargetState::Absent);
+            let current = scan.files.get(&path);
+            match (target, current) {
+                (
+                    TargetState::Present {
+                        sha256: target_sha,
+                        mode,
+                    },
+                    Some(cur),
+                ) => {
+                    let sha_ok = cur.sha256 == target_sha;
+                    let mode_ok = mode_matches(cur.mode, mode);
+                    if sha_ok && mode_ok {
+                        report.unchanged += 1;
+                        report.actions.push(RewindAction {
+                            path: path.clone(),
+                            action: "unchanged".to_string(),
+                            detail: None,
+                        });
+                    } else {
+                        if !dry_run {
+                            let dest = self.workspace_path(&path)?;
+                            if !sha_ok {
+                                self.restore_file(&dest, &target_sha, mode)?;
+                            } else {
+                                apply_mode(&dest, mode)?;
+                            }
+                        }
+                        report.restored += 1;
+                        report.actions.push(RewindAction {
+                            path: path.clone(),
+                            action: "restore".to_string(),
+                            detail: if dry_run {
+                                Some("dry-run".to_string())
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+                (
+                    TargetState::Present {
+                        sha256: target_sha,
+                        mode,
+                    },
+                    None,
+                ) => {
+                    if !dry_run {
+                        let dest = self.workspace_path(&path)?;
+                        self.restore_file(&dest, &target_sha, mode)?;
+                    }
+                    report.recreated += 1;
+                    report.actions.push(RewindAction {
+                        path: path.clone(),
+                        action: "recreate".to_string(),
+                        detail: if dry_run {
+                            Some("dry-run".to_string())
+                        } else {
+                            None
+                        },
+                    });
+                }
+                (TargetState::Absent, Some(_cur)) => {
+                    if !dry_run {
+                        self.trash_file(&path)?;
+                    }
+                    report.trashed += 1;
+                    report.actions.push(RewindAction {
+                        path: path.clone(),
+                        action: "trash".to_string(),
+                        detail: if dry_run {
+                            Some("dry-run".to_string())
+                        } else {
+                            None
+                        },
+                    });
+                }
+                (TargetState::Absent, None) => {
+                    report.unchanged += 1;
+                    report.actions.push(RewindAction {
+                        path: path.clone(),
+                        action: "unchanged".to_string(),
+                        detail: Some("already absent".to_string()),
+                    });
+                }
+            }
+        }
+
+        report.workspace_clean = self.verify_clean(&targets)?;
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+
+    fn write_file_retry(&self, path: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+        let result = retry_io(
+            || {
+                let mut f = File::create(path)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                Ok(())
+            },
+            DEFAULT_FS_ATTEMPTS,
+        );
+        result.map_err(|e| {
+            SnapshotError::Lock(lock_message("write file", path, DEFAULT_FS_ATTEMPTS, &e))
+        })
+    }
+
+    fn restore_file(
+        &self,
+        dest: &Path,
+        sha256: &str,
+        mode: Option<i64>,
+    ) -> Result<(), SnapshotError> {
+        let bytes = read_blob(&self.home, sha256)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_file_name(format!(".bbox-restore-{}.tmp", gen_id("r")));
+        self.write_file_retry(&tmp, &bytes)?;
+        if let Err(e) = apply_mode(&tmp, mode) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let rename_result = retry_io(|| fs::rename(&tmp, dest), DEFAULT_FS_ATTEMPTS);
+        if let Err(e) = rename_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(SnapshotError::Lock(lock_message(
+                "replace",
+                dest,
+                DEFAULT_FS_ATTEMPTS,
+                &e,
+            )));
+        }
+        Ok(())
+    }
+
+    fn trash_file(&self, rel: &str) -> Result<PathBuf, SnapshotError> {
+        let src = self.workspace_path(rel)?;
+        let rel_pb = rel_to_pathbuf(rel)?;
+        let trash_root = self.rewound_dir();
+        let mut dest = trash_root.join(&rel_pb);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            let base = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let mut n = 1u32;
+            loop {
+                let candidate = dest.with_file_name(format!("{base}.{n}"));
+                if !candidate.exists() {
+                    dest = candidate;
+                    break;
+                }
+                n += 1;
+                if n > 10_000 {
+                    return Err(SnapshotError::Lock(format!(
+                        "too many trashed copies already exist for {rel}"
+                    )));
+                }
+            }
+        }
+
+        let rename_result = retry_io(|| fs::rename(&src, &dest), DEFAULT_FS_ATTEMPTS);
+        match rename_result {
+            Ok(()) => {}
+            Err(e) if is_cross_device(&e) => {
+                let bytes = fs::read(&src)?;
+                self.write_file_retry(&dest, &bytes)?;
+                retry_io(|| fs::remove_file(&src), DEFAULT_FS_ATTEMPTS).map_err(|err| {
+                    SnapshotError::Lock(lock_message("remove", &src, DEFAULT_FS_ATTEMPTS, &err))
+                })?;
+            }
+            Err(e) => {
+                return Err(SnapshotError::Lock(lock_message(
+                    "move to trash",
+                    &src,
+                    DEFAULT_FS_ATTEMPTS,
+                    &e,
+                )));
+            }
+        }
+
+        // Remove empty directories left behind (never removes workspace root).
+        let mut current = src.parent().map(|p| p.to_path_buf());
+        while let Some(dir) = current {
+            if dir == self.workspace_root || !dir.starts_with(&self.workspace_root) {
+                break;
+            }
+            match fs::remove_dir(&dir) {
+                Ok(()) => current = dir.parent().map(|p| p.to_path_buf()),
+                Err(_) => break,
+            }
+        }
+        Ok(dest)
+    }
+
+    fn verify_clean(&self, targets: &BTreeMap<String, TargetState>) -> Result<bool, SnapshotError> {
+        let scan = scan_workspace(&self.workspace_root, &self.config)?;
+        for (path, target) in targets {
+            if scan.skipped_large_paths.contains(path) {
+                return Ok(false);
+            }
+            match target {
+                TargetState::Present { sha256, mode } => match scan.files.get(path) {
+                    Some(file) if &file.sha256 == sha256 && mode_matches(file.mode, *mode) => {}
+                    _ => return Ok(false),
+                },
+                TargetState::Absent => {
+                    if scan.files.contains_key(path) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for path in scan.files.keys() {
+            if !targets.contains_key(path) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

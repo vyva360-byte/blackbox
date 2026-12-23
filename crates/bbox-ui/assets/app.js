@@ -1,0 +1,1057 @@
+/* BLACKBOX Local Web Inspector — zero-dependency embedded frontend. */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    activeSessionId: null,
+    viewSession: null,
+    status: null,
+    detail: null,
+    sessions: [],
+    allApprovals: [],
+    approvalIndex: new Map(),
+    knownPending: null,
+    diff: null,
+    diffError: null,
+    diffLoading: false,
+    diffInFlight: false,
+    diffStep: null,
+    rewindPlan: null,
+    rewindResult: null,
+    expandedEvents: new Set(),
+    filter: 'all',
+    tab: 'timeline',
+    allSessions: true,
+    connected: false,
+    busy: {},
+    refreshing: false,
+    refreshQueued: false,
+    lastTimelineSig: '',
+    lastExpiredRefresh: 0,
+    pollCount: 0,
+    loadedOnce: false,
+  };
+
+  const DECISION_CLASS = {
+    allow: 'green',
+    approved: 'green',
+    redact: 'yellow',
+    block: 'red',
+    deny: 'red',
+    denied: 'red',
+    error: 'red',
+    ask_human: 'orange',
+    pending: 'orange',
+    timed_out: 'yellow',
+  };
+
+  const DECISION_LABEL = {
+    allow: 'ALLOW',
+    approved: 'APPROVED',
+    redact: 'REDACTED',
+    block: 'BLOCKED',
+    deny: 'DENIED',
+    denied: 'DENIED',
+    error: 'ERROR',
+    ask_human: 'ASK HUMAN',
+    pending: 'PENDING',
+    timed_out: 'TIMED OUT',
+  };
+
+  const STATUS_CLASS = { pending: 'orange', approved: 'green', denied: 'red', timed_out: 'yellow' };
+  const STATUS_LABEL = { pending: 'PENDING', approved: 'APPROVED', denied: 'DENIED', timed_out: 'TIMED OUT' };
+  const REWIND_ACTION = { restore: 'orange', recreate: 'blue', trash: 'yellow', unchanged: '' };
+
+  // ------------------------------------------------------------------
+  // Helpers
+  // ------------------------------------------------------------------
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, (ch) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+  }
+
+  function fmtUsd(n) {
+    const v = Number.isFinite(Number(n)) ? Number(n) : 0;
+    const abs = Math.abs(v);
+    if (abs === 0) return '$0.00';
+    if (abs < 0.01) return '$' + v.toFixed(5);
+    if (abs < 1) return '$' + v.toFixed(4);
+    return '$' + v.toFixed(2);
+  }
+
+  function fmtCap(n) {
+    const v = Number.isFinite(Number(n)) ? Number(n) : 0;
+    return '$' + v.toFixed(2);
+  }
+
+  function fmtInt(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return Math.round(v).toLocaleString('en-US');
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return '—';
+    const d = new Date(Number(ms));
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function fmtDateTime(ms) {
+    if (!ms) return '—';
+    const d = new Date(Number(ms));
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleString('en-US', { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  function fmtCountdown(msLeft) {
+    const total = Math.max(0, Math.floor(msLeft / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function padSeq(seq) {
+    return '#' + String(seq).padStart(5, '0');
+  }
+
+  function parsePayload(json) {
+    if (typeof json !== 'string') return json || null;
+    try { return JSON.parse(json); } catch (_) { return null; }
+  }
+
+  function prettyJson(value, fallback) {
+    if (value === null || value === undefined) return fallback || '';
+    try { return JSON.stringify(value, null, 2); } catch (_) { return fallback || String(value); }
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const init = { method: opts.method || 'GET', headers: { Accept: 'application/json' } };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = opts.body;
+    }
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch (_) {
+      const err = new Error('Local BLACKBOX server is unreachable.');
+      err.status = 0;
+      err.code = 'NETWORK';
+      throw err;
+    }
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = null; }
+    }
+    if (!res.ok) {
+      const err = new Error((data && data.error && data.error.message) || `Request failed (HTTP ${res.status})`);
+      err.status = res.status;
+      err.code = (data && data.error && data.error.code) || `HTTP_${res.status}`;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(message, kind) {
+    const wrap = $('toasts');
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || 'ok');
+    el.textContent = message;
+    wrap.appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s ease'; }, 3800);
+    setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 4200);
+  }
+
+  function setBusy(key, value) { if (value) state.busy[key] = true; else delete state.busy[key]; }
+
+  // ------------------------------------------------------------------
+  // Rendering: overview
+  // ------------------------------------------------------------------
+  function renderOverview() {
+    const st = state.status || {};
+    const detail = state.detail;
+    const session = detail && detail.session ? detail.session : null;
+    const stats = detail && detail.stats ? detail.stats : null;
+    const chain = detail && detail.chain ? detail.chain : null;
+    const budget = st.budget || {};
+    const activeId = state.activeSessionId || st.session_id || '';
+    const viewId = session ? session.id : (state.viewSession || activeId || '—');
+    const isLive = viewId === activeId;
+
+    const sessionPill = $('sessionPill');
+    sessionPill.textContent = viewId === '—' ? 's_------------' : viewId;
+    sessionPill.className = 'pill mono' + (isLive ? ' orange' : '');
+    sessionPill.title = isLive ? 'Live session' : 'Viewing recorded session';
+
+    $('ovSessionId').textContent = viewId;
+    $('ovHarness').textContent = session ? session.harness : (st.harness || '—');
+    const statusText = session ? session.status : '—';
+    const statusEl = $('ovStatus');
+    statusEl.textContent = statusText;
+    statusEl.className = 'chip status-' + esc(statusText);
+
+    $('ovTitle').textContent = session
+      ? (isLive ? 'Live Agent Session' : 'Recorded Session')
+      : 'Flight Recorder';
+    const ws = session ? session.cwd : (st.workspace_root || '');
+    const wsEl = $('ovWorkspace');
+    wsEl.textContent = ws || '—';
+    wsEl.title = ws || '';
+
+    // Chain badge
+    const chainBadge = $('chainBadge');
+    if (chain) {
+      chainBadge.textContent = chain.valid ? 'CHAIN VERIFIED' : 'CHAIN BROKEN';
+      chainBadge.className = 'pill ' + (chain.valid ? 'ok' : 'bad');
+      chainBadge.title = chain.valid
+        ? `${chain.events} events · head ${chain.head_hash}`
+        : (chain.error || 'Ledger chain verification failed');
+      $('kpiChainSub').textContent = chain.valid
+        ? `head ${String(chain.head_hash || '').slice(0, 10)}… · verified`
+        : 'integrity check failed';
+    } else {
+      chainBadge.textContent = 'CHAIN —';
+      chainBadge.className = 'pill';
+      chainBadge.title = 'Waiting for ledger data';
+      $('kpiChainSub').textContent = 'hash-chained in SQLite WAL';
+    }
+    $('kpiChainSub').style.color = chain && !chain.valid ? 'var(--red-b)' : '';
+
+    // Policy badge
+    const profile = st.policy_profile || 'custom';
+    const policyBadge = $('policyBadge');
+    policyBadge.textContent = 'POLICY ' + String(profile).toUpperCase();
+    policyBadge.className = 'pill ' + (profile === 'strict' ? 'orange' : profile === 'balanced' ? 'blue' : '');
+    policyBadge.title = st.policy_hash ? `policy hash ${st.policy_hash}` : 'Active local policy';
+
+    // Budget
+    const max = Number(budget.max_session_usd !== undefined ? budget.max_session_usd : 5);
+    const spent = session ? Number(session.total_cost_usd || 0) : Number(budget.spent_usd || 0);
+    const pct = max > 0 ? (spent / max) * 100 : 100;
+    const fillPct = Math.max(0, Math.min(100, pct));
+    $('spendLabel').textContent = `${fmtUsd(spent)} / ${fmtCap(max)}`;
+    const fill = $('spendFill');
+    fill.style.width = fillPct.toFixed(1) + '%';
+    fill.className = 'meter-fill' + (pct >= 90 || spent >= max ? ' danger' : pct >= 70 ? ' warn' : '');
+    $('spendMeter').setAttribute('aria-valuenow', String(Math.round(fillPct)));
+    const remaining = Math.max(max - spent, 0);
+    $('budgetRemaining').textContent = `${fmtUsd(remaining)} remaining`;
+    const stateTag = $('budgetState');
+    let tagText = 'WITHIN CAP';
+    let tagClass = 'state-tag';
+    if (session && session.status === 'halted') { tagText = 'HALTED'; tagClass = 'state-tag danger'; }
+    else if (max <= 0 || spent >= max) { tagText = 'CAP REACHED'; tagClass = 'state-tag danger'; }
+    else if (budget.warn || pct >= 70) { tagText = 'APPROACHING CAP'; tagClass = 'state-tag warn'; }
+    stateTag.textContent = tagText;
+    stateTag.className = tagClass;
+
+    // KPIs
+    const tin = session ? Number(session.total_tokens_in || 0) : 0;
+    const tout = session ? Number(session.total_tokens_out || 0) : 0;
+    $('kpiLlm').textContent = fmtInt(stats ? stats.llm_calls : (session ? 0 : 0));
+    $('kpiTokens').textContent = `${fmtInt(tin)} in · ${fmtInt(tout)} out tokens`;
+    $('kpiTools').textContent = fmtInt(stats ? stats.tool_calls : 0);
+    $('kpiRedact').textContent = fmtInt(stats ? stats.redacted_count : 0);
+    $('kpiEvents').textContent = fmtInt(stats ? stats.events_count : (chain ? chain.events : 0));
+    const pendingAll = state.allApprovals.filter((a) => a.status === 'pending').length;
+    $('kpiPending').textContent = fmtInt(pendingAll);
+    $('kpiPending').className = 'kpi-val ' + (pendingAll > 0 ? 'orange' : '');
+
+    $('footVersion').textContent = 'v' + (st.version || '1.0.0');
+    $('footLedger').textContent = st.ledger_path ? `ledger: ${st.ledger_path}` : '';
+  }
+
+  // ------------------------------------------------------------------
+  // Rendering: timeline
+  // ------------------------------------------------------------------
+  function passesFilter(ev) {
+    if (state.filter === 'all') return true;
+    const kind = String(ev.kind || '');
+    const dec = String(ev.decision || '');
+    if (state.filter === 'llm') return kind.indexOf('llm') === 0;
+    if (state.filter === 'tool') return kind.indexOf('tool') === 0;
+    if (state.filter === 'blocked') {
+      return ['block', 'redact', 'ask_human', 'error'].indexOf(dec) !== -1 || kind.indexOf('blocked') !== -1;
+    }
+    return true;
+  }
+
+  function eventView(ev) {
+    const p = parsePayload(ev.payload_json) || {};
+    const kind = String(ev.kind || 'event');
+    const dec = String(ev.decision || 'allow');
+    const isLlm = kind.indexOf('llm') === 0;
+    const isTool = kind.indexOf('tool') === 0;
+    let kindLabel = kind.replace(/_/g, ' ').toUpperCase();
+    let kindClass = '';
+    if (isLlm && kind !== 'llm_blocked') { kindLabel = 'LLM CALL'; kindClass = 'blue'; }
+    else if (isTool) { kindLabel = 'TOOL CALL'; kindClass = 'purple'; }
+    else if (dec === 'block' || kind === 'llm_blocked') { kindLabel = 'BLOCKED'; kindClass = 'red'; }
+
+    const chips = [];
+    if (ev.tokens_in || ev.tokens_out) {
+      chips.push(`<span class="metric">${fmtInt(ev.tokens_in)}↓ ${fmtInt(ev.tokens_out)}↑ tok</span>`);
+    }
+    if (Number(ev.cost_usd) > 0) chips.push(`<span class="metric cost">${fmtUsd(ev.cost_usd)}</span>`);
+    if (Number(ev.redacted_count) > 0) {
+      chips.push(`<span class="metric dlp">${fmtInt(ev.redacted_count)} secret${Number(ev.redacted_count) === 1 ? '' : 's'} redacted</span>`);
+    }
+    if (p.stream === true) chips.push('<span class="metric">stream</span>');
+
+    let title;
+    if (isLlm && kind === 'llm_call') {
+      title = `${ev.provider || 'llm'} → ${ev.model || 'unknown model'}`;
+    } else if (isTool) {
+      title = ev.tool_name || 'tool';
+    } else {
+      const errObj = p.error && typeof p.error === 'object' ? p.error : {};
+      title = errObj.code || p.code || kind.replace(/_/g, ' ');
+    }
+
+    const sub = [];
+    if (isLlm && kind === 'llm_call') {
+      if (p.status !== undefined) sub.push(`<span>HTTP ${esc(p.status)}</span>`);
+      if (p.usage_source) sub.push(`<span class="dim">usage:</span> ${esc(p.usage_source)}`);
+      if (p.finish_reason) sub.push(`<span class="dim">finish:</span> ${esc(p.finish_reason)}`);
+      if (ev.model) sub.push(`<span class="dim">model:</span> ${esc(ev.model)}`);
+    }
+    const rule = p.rule || p.rule_name || (p.approval && p.approval.rule_name);
+    if (rule) sub.push(`<span class="dim">rule:</span> ${esc(rule)}`);
+    if (p.reason) sub.push(`<span class="dim">reason:</span> ${esc(p.reason)}`);
+    if (p.error) {
+      if (typeof p.error === 'string') sub.push(`<span class="dim">error:</span> ${esc(p.error)}`);
+      else if (p.error.message) sub.push(`<span class="dim">error:</span> ${esc(p.error.code ? p.error.code + ' · ' : '')}${esc(p.error.message)}`);
+    }
+    if (p.outcome) sub.push(`<span class="dim">outcome:</span> ${esc(p.outcome)}`);
+    if (p.error_code && !p.error) sub.push(`<span class="dim">code:</span> ${esc(p.error_code)}`);
+
+    return {
+      kind, dec, kindLabel, kindClass, chips, title, sub,
+      decLabel: DECISION_LABEL[dec] || dec.toUpperCase(),
+      decClass: DECISION_CLASS[dec] || '',
+      decCss: dec.replace(/[^a-z0-9_]/gi, ''),
+      kindCss: isLlm ? 'llm' : isTool ? 'tool' : 'other',
+    };
+  }
+
+  function renderTimeline(force) {
+    const list = $('timelineList');
+    const empty = $('timelineEmpty');
+    const detail = state.detail;
+    const events = detail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
+    const filtered = events.filter(passesFilter);
+    const sig = [
+      state.viewSession || '',
+      state.filter,
+      filtered.map((e) => `${e.seq}:${e.decision}:${e.redacted_count}:${e.cost_usd}:${e.tokens_in}:${e.tokens_out}`).join(','),
+      Array.from(state.expandedEvents).sort().join(','),
+    ].join('|');
+    if (!force && sig === state.lastTimelineSig) return;
+    state.lastTimelineSig = sig;
+
+    if (!state.viewSession && !state.loadedOnce) {
+      list.innerHTML = '';
+      empty.classList.remove('hidden');
+      empty.innerHTML = '<strong>Connecting to the local ledger…</strong>Waiting for session data from the BLACKBOX server.';
+      return;
+    }
+    if (filtered.length === 0) {
+      list.innerHTML = '';
+      empty.classList.remove('hidden');
+      if (events.length === 0) {
+        empty.innerHTML = '<strong>No events recorded yet.</strong>Start a wrapped agent with <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or point a harness at <code>http://127.0.0.1:4242/v1/&lt;provider&gt;</code>. Every prompt, tool call, token and dollar spent lands here.';
+      } else {
+        empty.innerHTML = '<strong>No events match this filter.</strong>Choose “All” to see the full session timeline.';
+      }
+      return;
+    }
+    empty.classList.add('hidden');
+    list.innerHTML = filtered.map((ev) => {
+      const v = eventView(ev);
+      const expanded = state.expandedEvents.has(ev.seq);
+      const payloadText = prettyJson(parsePayload(ev.payload_json), ev.payload_json || '');
+      const subHtml = v.sub.length ? `<div class="event-sub">${v.sub.join(' · ')}</div>` : '';
+      const hash = String(ev.event_hash || '').slice(0, 10);
+      return `<article class="event dec-${esc(v.decCss)} kind-${esc(v.kindCss)}" data-seq="${esc(ev.seq)}">
+        <div class="event-rail">
+          <span class="seq">${esc(padSeq(ev.seq))}</span>
+          <span class="ev-time" title="${esc(fmtDateTime(ev.ts_ms))}">${esc(fmtTime(ev.ts_ms))}</span>
+        </div>
+        <div class="event-main">
+          <div class="event-top">
+            <span class="badge ${esc(v.kindClass)}">${esc(v.kindLabel)}</span>
+            <span class="badge ${esc(v.decClass)}">${esc(v.decLabel)}</span>
+            <span class="event-title">${esc(v.title)}</span>
+            ${v.chips.join('')}
+            <button class="event-toggle" type="button" data-toggle-seq="${esc(ev.seq)}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? 'Hide payload' : 'Payload'}</button>
+          </div>
+          ${subHtml}
+          <pre class="event-payload${expanded ? '' : ' hidden'}">${esc(payloadText)}</pre>
+        </div>
+        <div class="event-hash" title="event hash: ${esc(ev.event_hash || '')}">${esc(hash || '—')}</div>
+      </article>`;
+    }).join('');
+  }
+
+  // ------------------------------------------------------------------
+  // Rendering: approvals
+  // ------------------------------------------------------------------
+  function visibleApprovals() {
+    const all = state.allApprovals || [];
+    if (state.allSessions) return all;
+    return all.filter((a) => a.session_id === state.viewSession);
+  }
+
+  function renderApprovals() {
+    const wrap = $('pendingWrap');
+    const history = $('approvalHistory');
+    const all = state.allApprovals || [];
+    const pendingAll = all.filter((a) => a.status === 'pending');
+    const visible = visibleApprovals();
+    const pending = visible.filter((a) => a.status === 'pending');
+    const decided = visible
+      .filter((a) => a.status !== 'pending')
+      .sort((a, b) => (Number(b.decided_at_ms) || Number(b.ts_ms) || 0) - (Number(a.decided_at_ms) || Number(a.ts_ms) || 0))
+      .slice(0, 12);
+
+    const countEl = $('approvalsCount');
+    if (pendingAll.length > 0) {
+      countEl.textContent = String(pendingAll.length);
+      countEl.classList.remove('hidden');
+      countEl.classList.add('hot');
+    } else {
+      countEl.classList.add('hidden');
+      countEl.classList.remove('hot');
+    }
+
+    if (pending.length === 0) {
+      wrap.innerHTML = `<div class="empty"><strong>No pending approvals. All clear.</strong>${pendingAll.length > 0
+        ? 'Pending approvals exist for other sessions — enable “Show pending from all sessions”.'
+        : 'When an agent hits an <code>ask_human</code> rule, the call freezes here until you approve or deny it. Timeouts fail closed (deny).'}</div>`;
+    } else {
+      wrap.innerHTML = pending.map((a) => {
+        const left = Number(a.expires_at_ms) - Date.now();
+        const urgent = left <= 30000;
+        const busyKey = 'apr:' + a.id;
+        const disabled = state.busy[busyKey] ? ' disabled' : '';
+        const payloadText = prettyJson(parsePayload(a.payload_json), a.payload_json || '');
+        const decidedRule = a.rule_name || 'policy_gate';
+        return `<article class="approval-card${urgent ? ' urgent' : ''}" data-approval-card="${esc(a.id)}">
+          <div class="approval-head">
+            <div>
+              <div class="approval-headline">
+                <span class="badge red">HUMAN APPROVAL REQUIRED</span>
+                <span class="approval-rule">${esc(decidedRule)}</span>
+                <span class="approval-tool">${esc(a.tool_name || 'tool')}</span>
+              </div>
+              <div class="approval-reason">${esc(a.risk_reason || 'High-risk action requires approval')}</div>
+              <div class="approval-summary">${esc(a.summary || '')}</div>
+            </div>
+            <div class="approval-meta">
+              <span>${esc(a.session_id || '')}</span>
+              <span>requested ${esc(fmtTime(a.ts_ms))}</span>
+              <span class="approval-countdown${urgent ? ' urgent' : ''}" data-expires="${esc(a.expires_at_ms)}">expires in ${esc(fmtCountdown(left))}</span>
+            </div>
+          </div>
+          <pre class="approval-payload">${esc(payloadText)}</pre>
+          <div class="approval-actions">
+            <button class="btn success" type="button" data-approval-id="${esc(a.id)}" data-decision="allow_once" data-halt="0"${disabled}>✓ Approve Once</button>
+            <button class="btn solar" type="button" data-approval-id="${esc(a.id)}" data-decision="allow_session" data-halt="0"${disabled}>⇢ Allow Session</button>
+            <button class="btn danger" type="button" data-approval-id="${esc(a.id)}" data-decision="deny" data-halt="1"${disabled}>✕ Deny &amp; Halt</button>
+          </div>
+        </article>`;
+      }).join('');
+    }
+
+    if (decided.length === 0) {
+      history.innerHTML = '<div class="history-empty">No decisions recorded yet.</div>';
+    } else {
+      history.innerHTML = decided.map((a) => {
+        const cls = STATUS_CLASS[a.status] || '';
+        const label = STATUS_LABEL[a.status] || String(a.status).toUpperCase();
+        const who = a.decided_by || '—';
+        const when = a.decided_at_ms ? fmtDateTime(a.decided_at_ms) : fmtDateTime(a.ts_ms);
+        const dec = a.decision ? ` · ${esc(a.decision)}` : '';
+        return `<div class="history-row">
+          <div><span class="badge ${esc(cls)}">${esc(label)}</span></div>
+          <div class="history-main"><span class="mono">${esc(a.tool_name || 'tool')}</span> · rule <span class="mono">${esc(a.rule_name || '—')}</span>${dec}<div>${esc(a.risk_reason || '')}</div></div>
+          <div class="history-meta">${esc(who)} · ${esc(when)}</div>
+        </div>`;
+      }).join('');
+    }
+
+    $('kpiPending').textContent = fmtInt(pendingAll.length);
+    $('kpiPending').className = 'kpi-val ' + (pendingAll.length > 0 ? 'orange' : '');
+  }
+
+  async function decideApproval(id, decision, halt) {
+    const key = 'apr:' + id;
+    if (state.busy[key]) return;
+    const approval = state.approvalIndex.get(id);
+    setBusy(key, true);
+    renderApprovals();
+    try {
+      await api(`/api/approvals/${encodeURIComponent(id)}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, actor: 'web-ui', halt: !!halt }),
+      });
+      if (decision === 'deny') {
+        toast(halt ? 'Denied — tool call blocked and session halted.' : 'Denied — tool call blocked.', 'warn');
+      } else if (decision === 'allow_session') {
+        toast('Allowed for this session — matching rule will pass without prompting.');
+      } else {
+        toast('Approved once — the agent may continue.');
+      }
+    } catch (err) {
+      if (err.status === 409) {
+        if (halt && approval && approval.session_id) {
+          try {
+            await api(`/api/sessions/${encodeURIComponent(approval.session_id)}/halt`, {
+              method: 'POST',
+              body: JSON.stringify({ actor: 'web-ui' }),
+            });
+            toast('Approval was already decided elsewhere — session halted instead.', 'warn');
+          } catch (err2) {
+            toast(err2.message || 'Could not halt session.', 'err');
+          }
+        } else {
+          toast('This approval was already decided by another operator or timed out.', 'warn');
+        }
+      } else if (err.status === 404) {
+        toast('Approval no longer exists.', 'warn');
+      } else {
+        toast(err.message || 'Could not submit decision.', 'err');
+      }
+    } finally {
+      setBusy(key, false);
+      await refreshAll(false, true);
+      renderApprovals();
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Rendering: sessions
+  // ------------------------------------------------------------------
+  function renderSessions() {
+    const list = $('sessionsList');
+    const sessions = state.sessions || [];
+    if (sessions.length === 0) {
+      list.innerHTML = '<div class="empty"><strong>No sessions in this ledger yet.</strong>Run <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or <code>bbox proxy</code> to create the first flight-recorder session.</div>';
+      return;
+    }
+    list.innerHTML = sessions.map((entry) => {
+      const s = entry.session || {};
+      const selected = s.id === state.viewSession;
+      const live = s.id === state.activeSessionId;
+      const statusCls = 'chip status-' + String(s.status || '');
+      const pending = Number(entry.pending_approvals || 0);
+      return `<button type="button" class="session-card${selected ? ' selected' : ''}" data-session-id="${esc(s.id)}" aria-pressed="${selected ? 'true' : 'false'}">
+        <div>
+          <div class="session-id">${esc(s.id)} ${live ? '<span class="badge orange">LIVE</span>' : ''} <span class="${esc(statusCls)}">${esc(s.status || 'unknown')}</span>${pending > 0 ? ` <span class="badge red">${pending} pending</span>` : ''}</div>
+          <div class="session-sub">${esc(s.harness || 'generic')} · started ${esc(fmtDateTime(s.started_at))} · ${esc(s.cwd || '')}</div>
+        </div>
+        <div class="session-cell"><div class="kpi-label">Cost</div><div class="v">${esc(fmtUsd(s.total_cost_usd))}</div></div>
+        <div class="session-cell"><div class="kpi-label">Tokens</div><div class="v">${esc(fmtInt(Number(s.total_tokens_in || 0) + Number(s.total_tokens_out || 0)))}</div></div>
+        <div class="session-cell opt"><div class="kpi-label">Events</div><div class="v">${esc(fmtInt(entry.events_count || 0))}</div></div>
+        <div class="session-cell opt"><div class="kpi-label">Chain</div><div class="v ${entry.chain_valid ? 'valid' : 'invalid'}">${entry.chain_valid ? '✓ valid' : '✕ broken'}</div></div>
+        <div class="session-cell"><div class="kpi-label">LLM / Tools</div><div class="v">${esc(fmtInt(entry.llm_calls || 0))} / ${esc(fmtInt(entry.tool_calls || 0))}</div></div>
+      </button>`;
+    }).join('');
+  }
+
+  // ------------------------------------------------------------------
+  // Rendering: diff & rewind
+  // ------------------------------------------------------------------
+  function renderDiff() {
+    const statsEl = $('diffStats');
+    const listEl = $('diffList');
+    const emptyEl = $('diffEmpty');
+    const panel = $('rewindPanel');
+    const rollbackBtn = $('rollbackBtn');
+    const diff = state.diff;
+
+    if (state.diffLoading && !diff) {
+      statsEl.innerHTML = '';
+      listEl.innerHTML = '';
+      emptyEl.classList.remove('hidden', 'error');
+      emptyEl.innerHTML = '<strong>Loading workspace diff…</strong>Comparing the workspace against the session baseline blobs.';
+      return;
+    }
+    if (state.diffError) {
+      statsEl.innerHTML = '';
+      listEl.innerHTML = '';
+      emptyEl.classList.remove('hidden');
+      emptyEl.classList.add('error');
+      emptyEl.innerHTML = `<strong>Diff unavailable for this session.</strong>${esc(state.diffError)}<br><br>Start a session with <code>bbox wrap</code> (shadow-FS snapshots enabled) to capture a baseline for <code>bbox diff</code> and <code>bbox rewind</code>.`;
+      return;
+    }
+    if (!diff) {
+      statsEl.innerHTML = '';
+      listEl.innerHTML = '';
+      emptyEl.classList.remove('hidden');
+      emptyEl.classList.remove('error');
+      emptyEl.innerHTML = '<strong>No diff loaded.</strong>Choose “Refresh Diff” to compare the workspace with the session baseline.';
+      return;
+    }
+    const stats = diff.stats || {};
+    statsEl.innerHTML = `
+      <div class="diff-stat"><div class="kpi-label">Modified</div><div class="val orange">${fmtInt(stats.modified || 0)}</div></div>
+      <div class="diff-stat"><div class="kpi-label">Created</div><div class="val" style="color:var(--blue-b)">${fmtInt(stats.created || 0)}</div></div>
+      <div class="diff-stat"><div class="kpi-label">Deleted</div><div class="val red">${fmtInt(stats.deleted || 0)}</div></div>
+      <div class="diff-stat"><div class="kpi-label">Line Delta</div><div class="val"><span style="color:var(--green-b)">+${fmtInt(stats.additions || 0)}</span> <span style="color:var(--red-b)">−${fmtInt(stats.deletions || 0)}</span></div></div>`;
+
+    const files = []
+      .concat((diff.modified || []).map((f) => ({ f, status: 'modified' })))
+      .concat((diff.created || []).map((f) => ({ f, status: 'created' })))
+      .concat((diff.deleted || []).map((f) => ({ f, status: 'deleted' })));
+
+    if (files.length === 0) {
+      listEl.innerHTML = '';
+      emptyEl.classList.remove('hidden');
+      emptyEl.classList.remove('error');
+      emptyEl.innerHTML = '<strong>Workspace matches the session baseline.</strong>No files were modified, created or deleted in this session yet.';
+      return;
+    }
+    emptyEl.classList.add('hidden');
+    listEl.innerHTML = files.map(({ f, status }) => {
+      const badgeCls = status === 'modified' ? 'orange' : status === 'created' ? 'blue' : 'red';
+      let body;
+      if (f.binary) {
+        body = `<div class="diff-binary">Binary file differs · before ${esc(String(f.before_sha256 || 'none').slice(0, 10))} → after ${esc(String(f.after_sha256 || 'none').slice(0, 10))}</div>`;
+      } else {
+        const lines = String(f.unified || '').split('\n');
+        if (lines.length && lines[lines.length - 1] === '') lines.pop();
+        const limit = 260;
+        const shown = lines.slice(0, limit).map((line) => {
+          let cls = '';
+          if (line.indexOf('+++') === 0 || line.indexOf('---') === 0 || line.indexOf('diff ') === 0 || line.indexOf('index ') === 0) cls = 'hdr';
+          else if (line.indexOf('@@') === 0) cls = 'hunk';
+          else if (line.charAt(0) === '+') cls = 'add';
+          else if (line.charAt(0) === '-') cls = 'del';
+          return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+        }).join('');
+        const more = lines.length > limit ? `<span class="diff-line hdr">… diff truncated — ${lines.length - limit} more lines (run bbox diff for the full patch) …</span>` : '';
+        body = `<pre class="diff-code">${shown}${more}</pre>`;
+      }
+      return `<section class="diff-file">
+        <div class="diff-file-head">
+          <span class="badge ${badgeCls}">${esc(status)}</span>
+          <span class="diff-path">${esc(f.path)}</span>
+          <span class="diff-count"><span class="add">+${fmtInt(f.additions || 0)}</span> · <span class="del">−${fmtInt(f.deletions || 0)}</span></span>
+        </div>
+        ${body}
+      </section>`;
+    }).join('');
+
+    if (rollbackBtn) rollbackBtn.disabled = !!state.busy['rewind'];
+    if (panel && !state.rewindPlan && !state.rewindResult) panel.classList.add('hidden');
+  }
+
+  function renderRewindPanel() {
+    const panel = $('rewindPanel');
+    if (!panel) return;
+    if (!state.rewindPlan && !state.rewindResult) {
+      panel.className = 'rewind-panel hidden';
+      panel.innerHTML = '';
+      return;
+    }
+    if (state.rewindResult) {
+      const r = state.rewindResult;
+      const clean = !!r.workspace_clean;
+      panel.className = 'rewind-panel ' + (clean ? 'clean' : 'broken');
+      panel.innerHTML = `
+        <div class="rewind-title">⟲ Atomic Rollback Complete <span class="badge ${clean ? 'green' : 'red'}">${clean ? 'WORKSPACE CLEAN' : 'WORKSPACE DIRTY'}</span></div>
+        <div class="rewind-sub">Session <span class="mono">${esc(r.session_id)}</span> processed in <strong class="mono">${esc(r.duration_ms)} ms</strong>. ${clean
+          ? 'Every baseline file is bit-for-bit restored. Newly created files were moved to <code>~/.blackbox/rewound/&lt;session-id&gt;/</code> — nothing was deleted.'
+          : 'Some files could not be restored. Check the actions below and run <code>bbox rewind</code> again.'}</div>
+        <div class="rewind-counts">
+          <span class="badge orange">${fmtInt(r.restored)} restored</span>
+          <span class="badge blue">${fmtInt(r.recreated)} recreated</span>
+          <span class="badge yellow">${fmtInt(r.trashed)} archived to trash</span>
+          <span class="badge">${fmtInt(r.unchanged)} unchanged</span>
+        </div>
+        <div class="rewind-actions">
+          <button class="btn ghost sm" type="button" data-rewind-action="dismiss">Dismiss</button>
+        </div>`;
+      return;
+    }
+    const plan = state.rewindPlan;
+    const changes = (plan.actions || []).filter((a) => a.action !== 'unchanged');
+    const nothing = Number(plan.restored || 0) + Number(plan.recreated || 0) + Number(plan.trashed || 0) === 0;
+    const shown = changes.slice(0, 40);
+    const busy = !!state.busy['rewind'];
+    panel.className = 'rewind-panel';
+    panel.innerHTML = `
+      <div class="rewind-title">⟲ Rollback Plan <span class="badge orange">DRY RUN</span></div>
+      <div class="rewind-sub">${nothing
+        ? 'The workspace already matches the session baseline — nothing needs to be rewound.'
+        : `This will restore <strong>${fmtInt(plan.restored)}</strong> modified file(s), recreate <strong>${fmtInt(plan.recreated)}</strong> deleted file(s), and archive <strong>${fmtInt(plan.trashed)}</strong> newly created file(s) to <code>~/.blackbox/rewound/${esc(plan.session_id)}/</code>. Nothing is deleted.`}</div>
+      <div class="rewind-counts">
+        <span class="badge orange">${fmtInt(plan.restored)} restore</span>
+        <span class="badge blue">${fmtInt(plan.recreated)} recreate</span>
+        <span class="badge yellow">${fmtInt(plan.trashed)} trash</span>
+        <span class="badge">${fmtInt(plan.unchanged)} unchanged</span>
+      </div>
+      ${shown.length ? `<div class="plan-list">${shown.map((a) => `<div class="plan-row"><span class="badge ${REWIND_ACTION[a.action] || ''}">${esc(a.action)}</span><span>${esc(a.path)}</span></div>`).join('')}${changes.length > shown.length ? `<div class="plan-row">… and ${changes.length - shown.length} more action(s)</div>` : ''}</div>` : ''}
+      <div class="rewind-actions">
+        <button class="btn danger-solid" type="button" data-rewind-action="confirm"${nothing || busy ? ' disabled' : ''}>${busy ? 'Rewinding…' : '⟲ Confirm Atomic Rollback'}</button>
+        <button class="btn ghost" type="button" data-rewind-action="cancel"${busy ? ' disabled' : ''}>Cancel</button>
+      </div>`;
+  }
+
+  async function loadDiff(showLoading) {
+    if (!state.viewSession || state.diffInFlight) return;
+    state.diffInFlight = true;
+    if (showLoading) { state.diffLoading = true; renderDiff(); }
+    try {
+      const q = state.diffStep ? '?step=' + encodeURIComponent(state.diffStep) : '';
+      const data = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/diff${q}`);
+      state.diff = data;
+      state.diffError = null;
+    } catch (err) {
+      state.diff = null;
+      state.diffError = err.message || 'Diff unavailable';
+    } finally {
+      state.diffInFlight = false;
+      state.diffLoading = false;
+      renderDiff();
+    }
+  }
+
+  async function startDryRun() {
+    if (!state.viewSession || state.busy['rewind']) return;
+    setBusy('rewind', true);
+    const btn = $('rollbackBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const body = { dry_run: true };
+      if (state.diffStep) body.step = state.diffStep;
+      const report = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/rewind`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      state.rewindPlan = report;
+      state.rewindResult = null;
+      renderRewindPanel();
+      const panel = $('rewindPanel');
+      if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (err) {
+      toast(err.message || 'Could not build rollback plan.', 'err');
+    } finally {
+      setBusy('rewind', false);
+      if (btn) btn.disabled = false;
+      if (state.rewindPlan && !state.rewindResult) renderRewindPanel();
+    }
+  }
+
+  async function confirmRewind() {
+    if (!state.viewSession || state.busy['rewind']) return;
+    setBusy('rewind', true);
+    renderRewindPanel();
+    try {
+      const body = { dry_run: false };
+      if (state.diffStep) body.step = state.diffStep;
+      const report = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/rewind`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      state.rewindResult = report;
+      state.rewindPlan = null;
+      renderRewindPanel();
+      toast(report.workspace_clean
+        ? `Atomic rollback complete in ${report.duration_ms} ms — workspace clean.`
+        : `Rollback finished in ${report.duration_ms} ms, but the workspace is not fully clean.`, report.workspace_clean ? 'ok' : 'warn');
+      await refreshAll(false, true);
+      state.diff = null;
+      await loadDiff(true);
+    } catch (err) {
+      toast(err.message || 'Rollback failed.', 'err');
+      renderRewindPanel();
+    } finally {
+      setBusy('rewind', false);
+      renderRewindPanel();
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Data loading
+  // ------------------------------------------------------------------
+  async function refreshAll(includeDiff, forceTimeline) {
+    if (state.refreshing) { state.refreshQueued = true; return; }
+    state.refreshing = true;
+    try {
+      const jobs = [];
+      jobs.push(api('/api/status').then((d) => {
+        state.status = d;
+        if (d && d.session_id) {
+          if (!state.activeSessionId) state.activeSessionId = d.session_id;
+          if (!state.viewSession) state.viewSession = d.session_id;
+        }
+      }).catch(() => {}));
+      jobs.push(api('/api/sessions').then((d) => {
+        state.sessions = (d && d.sessions) || [];
+        if (d && d.active_session_id && !state.activeSessionId) state.activeSessionId = d.active_session_id;
+      }).catch(() => {}));
+      jobs.push(api('/api/approvals').then((d) => {
+        const approvals = (d && d.approvals) || [];
+        state.allApprovals = approvals;
+        state.approvalIndex = new Map(approvals.map((a) => [a.id, a]));
+        const pending = approvals.filter((a) => a.status === 'pending');
+        const ids = new Set(pending.map((a) => a.id));
+        if (state.knownPending === null) {
+          state.knownPending = ids;
+        } else {
+          pending.forEach((a) => {
+            if (!state.knownPending.has(a.id)) {
+              toast(`Approval required: ${a.tool_name || 'tool call'} — ${a.risk_reason || a.rule_name || 'policy gate'}`, 'warn');
+              scheduleRefresh(120, true);
+            }
+          });
+          state.knownPending = ids;
+        }
+      }).catch(() => {}));
+      await Promise.all(jobs);
+
+      if (state.viewSession) {
+        try {
+          state.detail = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}`);
+        } catch (err) {
+          if (err.status === 404 && state.activeSessionId && state.viewSession !== state.activeSessionId) {
+            state.viewSession = state.activeSessionId;
+            try { state.detail = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}`); } catch (_) { /* keep previous */ }
+          }
+        }
+      }
+      state.loadedOnce = true;
+      renderOverview();
+      renderTimeline(!!forceTimeline);
+      renderApprovals();
+      renderSessions();
+      if (includeDiff && state.tab === 'diff') await loadDiff(false);
+      else if (state.tab === 'diff' && state.loadedOnce && !state.rewindPlan && !state.rewindResult) {
+        // Periodic light refresh while the diff tab is open (picks up filesystem edits).
+        state.pollCount += 1;
+        if (state.pollCount % 2 === 0) await loadDiff(false);
+      }
+    } finally {
+      state.refreshing = false;
+      if (state.refreshQueued) {
+        state.refreshQueued = false;
+        scheduleRefresh(60, false);
+      }
+    }
+  }
+
+  let refreshTimer = null;
+  let queuedDiff = false;
+  function scheduleRefresh(delay, includeDiff) {
+    if (includeDiff) queuedDiff = true;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      const withDiff = queuedDiff;
+      queuedDiff = false;
+      refreshAll(withDiff, false);
+    }, delay === undefined ? 150 : delay);
+  }
+
+  // ------------------------------------------------------------------
+  // Tabs, SSE, events
+  // ------------------------------------------------------------------
+  function setTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll('.tab').forEach((btn) => {
+      const active = btn.getAttribute('data-tab') === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('.view').forEach((view) => {
+      view.classList.toggle('active', view.id === 'view-' + tab);
+    });
+    if (tab === 'diff') {
+      if (!state.diff && !state.diffError) loadDiff(true);
+      else renderDiff();
+    } else if (tab === 'timeline') {
+      renderTimeline(true);
+    } else if (tab === 'approvals') {
+      renderApprovals();
+    } else if (tab === 'sessions') {
+      renderSessions();
+    }
+  }
+
+  function selectSession(id) {
+    if (!id || id === state.viewSession) return;
+    state.viewSession = id;
+    state.detail = null;
+    state.diff = null;
+    state.diffError = null;
+    state.rewindPlan = null;
+    state.rewindResult = null;
+    state.expandedEvents = new Set();
+    state.lastTimelineSig = '';
+    refreshAll(state.tab === 'diff', true).then(() => {
+      if (state.tab === 'diff') loadDiff(true);
+    });
+  }
+
+  function setConn(online, text) {
+    state.connected = online;
+    const wrap = $('connState');
+    const dot = $('liveDot');
+    if (wrap) wrap.className = 'conn ' + (online ? 'online' : 'offline');
+    if ($('connText')) $('connText').textContent = text || (online ? 'live stream' : 'polling fallback');
+    if (dot) dot.classList.toggle('offline', !online);
+  }
+
+  function connectSSE() {
+    if (typeof window.EventSource !== 'function') {
+      setConn(false, 'polling');
+      return;
+    }
+    let es;
+    try { es = new EventSource('/api/stream'); } catch (_) { setConn(false, 'polling'); return; }
+    es.addEventListener('hello', () => setConn(true, 'live stream'));
+    es.addEventListener('bus', (event) => {
+      setConn(true, 'live stream');
+      let ev = null;
+      try { ev = JSON.parse(event.data); } catch (_) { ev = null; }
+      const isRewound = ev && ev.kind === 'rewound';
+      scheduleRefresh(130, true);
+      if (isRewound && state.tab === 'diff') {
+        state.rewindPlan = null;
+        state.diff = null;
+        scheduleRefresh(250, true);
+      }
+    });
+    es.onopen = () => setConn(true, 'live stream');
+    es.onerror = () => {
+      if (es.readyState === 2) {
+        setConn(false, 'reconnecting');
+        setTimeout(connectSSE, 2500);
+      } else {
+        setConn(false, 'reconnecting');
+      }
+    };
+  }
+
+  function countdownTick() {
+    const nodes = document.querySelectorAll('.approval-countdown[data-expires]');
+    let expired = false;
+    nodes.forEach((node) => {
+      const expires = Number(node.getAttribute('data-expires'));
+      const left = expires - Date.now();
+      if (left <= 0) {
+        node.textContent = 'expired — failing closed';
+        node.classList.add('urgent');
+        expired = true;
+      } else {
+        node.textContent = 'expires in ' + fmtCountdown(left);
+        node.classList.toggle('urgent', left <= 30000);
+      }
+    });
+    if (expired && Date.now() - state.lastExpiredRefresh > 2500) {
+      state.lastExpiredRefresh = Date.now();
+      scheduleRefresh(800, false);
+    }
+  }
+
+  function bind() {
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => setTab(btn.getAttribute('data-tab')));
+    });
+
+    $('refreshBtn').addEventListener('click', () => {
+      refreshAll(true, true);
+      if (state.tab === 'diff') loadDiff(true);
+    });
+
+    $('eventFilters').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-filter]');
+      if (!btn) return;
+      state.filter = btn.getAttribute('data-filter');
+      document.querySelectorAll('#eventFilters .chip-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      renderTimeline(true);
+    });
+
+    $('timelineList').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-toggle-seq]');
+      if (!btn) return;
+      const seq = Number(btn.getAttribute('data-toggle-seq'));
+      if (state.expandedEvents.has(seq)) state.expandedEvents.delete(seq);
+      else state.expandedEvents.add(seq);
+      renderTimeline(true);
+    });
+
+    $('pendingWrap').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-approval-id]');
+      if (!btn) return;
+      const id = btn.getAttribute('data-approval-id');
+      const decision = btn.getAttribute('data-decision');
+      const halt = btn.getAttribute('data-halt') === '1';
+      decideApproval(id, decision, halt);
+    });
+
+    $('allSessionsToggle').addEventListener('change', (event) => {
+      state.allSessions = !!event.target.checked;
+      renderApprovals();
+    });
+
+    $('sessionsList').addEventListener('click', (event) => {
+      const card = event.target.closest('[data-session-id]');
+      if (!card) return;
+      selectSession(card.getAttribute('data-session-id'));
+    });
+
+    $('selectLiveBtn').addEventListener('click', () => {
+      if (state.activeSessionId) selectSession(state.activeSessionId);
+      else toast('No live session yet.', 'warn');
+    });
+
+    $('diffRefreshBtn').addEventListener('click', () => {
+      state.rewindPlan = null;
+      state.rewindResult = null;
+      renderRewindPanel();
+      loadDiff(true);
+    });
+    $('rollbackBtn').addEventListener('click', startDryRun);
+    $('rewindPanel').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-rewind-action]');
+      if (!btn || btn.disabled) return;
+      const action = btn.getAttribute('data-rewind-action');
+      if (action === 'confirm') confirmRewind();
+      else if (action === 'cancel') { state.rewindPlan = null; renderRewindPanel(); }
+      else if (action === 'dismiss') { state.rewindResult = null; renderRewindPanel(); }
+    });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        if (state.rewindPlan) { state.rewindPlan = null; renderRewindPanel(); }
+      }
+    });
+  }
+
+  function init() {
+    bind();
+    setConn(false, 'connecting');
+    refreshAll(false, true);
+    connectSSE();
+    setInterval(() => {
+      if (document.hidden) return;
+      refreshAll(false, false);
+    }, 2000);
+    setInterval(countdownTick, 1000);
+    // If the server is not ready yet on first paint, retry shortly.
+    setTimeout(() => { if (!state.loadedOnce) refreshAll(false, true); }, 1200);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

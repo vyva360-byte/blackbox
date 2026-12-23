@@ -1,0 +1,39 @@
+name: 'Verified by BLACKBOX'
+description: >-
+  Attach a BLACKBOX agent-session attestation (cost, tool calls, DLP redactions,
+  SHA-256 ledger digest) to the pull request from a `bbox export` session file.
+author: 'BLACKBOX'
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  session-export:
+    description: >-
+      Path to the session export JSON produced by
+      `bbox export --session latest --out blackbox-session.json`.
+    required: true
+  github-token:
+    description: 'Token used to create or update the pull request comment.'
+    required: false
+    default: ${{ github.token }}
+  comment:
+    description: 'Set to "false" to skip posting the PR comment and only print/summarize the attestation.'
+    required: false
+    default: 'true'
+  fail-on-invalid-chain:
+    description: 'Fail the step when the SHA-256 ledger hash chain in the export is invalid.'
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Generate BLACKBOX attestation
+      shell: bash
+      env:
+        BBOX_SESSION_EXPORT: ${{ inputs.session-export }}
+        BBOX_GITHUB_TOKEN: ${{ inputs.github-token }}
+        BBOX_COMMENT: ${{ inputs.comment }}
+        BBOX_FAIL_ON_INVALID_CHAIN: ${{ inputs.fail-on-invalid-chain }}
+      run: node "${{ github.action_path }}/post-comment.mjs"
