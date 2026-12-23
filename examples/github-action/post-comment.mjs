@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // "Verified by BLACKBOX" — zero-dependency Node 18+ helper for the composite action.
 //
 // Reads a `bbox export` session file (schema `blackbox.session.v1`), writes an attestation JSON,

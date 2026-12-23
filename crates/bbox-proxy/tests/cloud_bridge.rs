@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for the optional cloud approval bridge against a mock HTTP server that
 //! mirrors the `blackbox-cloud` `/v1/approvals/*` API shapes.
 

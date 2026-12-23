@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use serde::{Deserialize, Serialize};
 
 /// One action taken (or planned during a dry-run) by [`crate::SnapshotEngine::rewind`].

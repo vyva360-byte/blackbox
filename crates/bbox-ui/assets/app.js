@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /* BLACKBOX Local Web Inspector — zero-dependency embedded frontend. */
 (function () {
   'use strict';

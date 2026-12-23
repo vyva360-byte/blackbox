@@ -92,9 +92,9 @@ live timeline, spend gauge, DLP counters, pending approval cards, unified diffs 
 | **Async LLM proxy** | Local reverse proxy on `127.0.0.1:4242` for OpenAI, Anthropic, Gemini, xAI, OpenRouter and Bedrock routes. True SSE chunk pass-through with a tee to a streaming usage parser — full responses are never buffered before forwarding. |
 | **MCP stdio shim** | `bbox mcp-shim -- <server>` transparently intercepts JSON-RPC `tools/call` and `resources/read`, enforces policy, gates high-risk tools on human approval, and logs everything without corrupting stdout. |
 | **Secret DLP before egress** | Regex + Shannon-entropy redaction for AWS, Stripe, GitHub, Cloudflare, OpenAI, Anthropic, PEM private keys, JWTs and high-entropy tokens. Matches are replaced with deterministic `[REDACTED:<KIND>:<sha8>]` tokens and never stored. |
-| **Policy firewall (`blackbox.yaml`)** | Ordered rules matching tool name, command regex, path glob, domain glob, HTTP method and writes outside the workspace, with actions `allow`, `redact`, `ask_human`, `block`. Three calibrated presets: `observe`, `balanced`, `strict`. |
-| **Spend + loop circuit breakers** | Hard session dollar cap (HTTP 402 `BLACKBOX_BUDGET_EXCEEDED`), identical-tool-call loop detection and consecutive-error breakers (HTTP 429 / JSON-RPC `BLACKBOX_LOOP_DETECTED`). Embedded pricing table for six providers with YAML overrides. |
-| **Human approval gates** | `ask_human` rules freeze the tool call or request until a human chooses **Approve Once**, **Allow Session** or **Deny & Halt** — via the Web Inspector API, the terminal, `bbox approve`, or opt-in Discord/Slack/mobile cloud adapters. Timeouts fail closed (DENY). |
+| **Policy firewall (`blackbox.yaml`)** | Ordered rules matching tool name, command regex, path glob, domain glob, HTTP method and writes outside the workspace, with actions `allow`, `redact`, `ask_human`, `block`. Enforced by `bbox mcp-shim` on MCP tool calls. Three calibrated presets: `observe`, `balanced`, `strict`. |
+| **Spend + loop circuit breakers** | Hard session dollar cap on proxied LLM calls (HTTP 402 `BLACKBOX_BUDGET_EXCEEDED`), identical-tool-call and consecutive-error loop breaker in the MCP shim (JSON-RPC `-32003 BLACKBOX_LOOP_DETECTED`), and an LLM consecutive-failure circuit breaker in the proxy (HTTP 429 `BLACKBOX_LOOP_DETECTED`). Embedded pricing table for six providers with YAML overrides. |
+| **Human approval gates** | `ask_human` rules freeze the MCP tool call until a human chooses **Approve Once**, **Allow Session** or **Deny & Halt** — via the Web Inspector API, the interactive terminal prompt, `bbox approve`, or opt-in Discord/Slack/mobile cloud adapters. Timeouts fail closed (DENY). |
 | **Shadow FS + atomic rewind** | Content-addressed SHA-256 blobs under `~/.blackbox/blobs/`. `bbox diff` shows modified/created/deleted files; `bbox rewind` (with `--step` and `--dry-run`) restores baselines, recreates deletions and moves new files to a recoverable trash folder. Handles Windows NTFS file locks with exponential-backoff retries. |
 | **Embedded Web Inspector** | Obsidian + solar-orange local UI compiled into the binary with `rust-embed`: zero external files, zero CDNs. Live SSE stream, approval cards, session history, diff viewer, chain badge and rollback. |
 | **Harness auto-wrappers** | `bbox wrap` profiles for top coding harnesses plus a generic command fallback; injects provider base URLs, session id, policy path and workspace root automatically. |
@@ -184,6 +184,12 @@ Presets:
 | `balanced` *(default)* | Day-to-day coding agents | Redacts secrets, $5 / $1.50 caps, loop breaker, asks a human before destructive shell, Cloudflare/DNS changes, Stripe/billing writes, outbound email/webhooks, and writes outside the workspace. |
 | `strict` | Unattended or high-risk runs | Blocks destructive shell, DNS/Cloudflare, outbound sends and outside-workspace writes; asks before billing writes; $2 / $0.50 caps and 3/3 loop limits. |
 
+Rules are evaluated by `bbox mcp-shim` on MCP `tools/call` and `resources/read` requests. The HTTP
+LLM proxy enforces DLP secret redaction, the session budget cap, the upstream-failure circuit
+breaker and session halt on proxied requests (it does not run tool rules, because LLM requests
+carry no tool name, command or path). The interactive terminal prompt answers `ask_human`
+requests whenever a controlling TTY exists, including with `wrap --no-ui`.
+
 Runnable examples live in `examples/blackbox.observe.yaml`, `examples/blackbox.balanced.yaml` and
 `examples/blackbox.strict.yaml`. The strict profile is exercised against the rogue-session fixture:
 
@@ -226,9 +232,17 @@ pwsh -File ./scripts/bench-proxy.ps1 -Chunks 300 -Requests 10 -Enforce
 ```
 
 The benchmark starts a mock OpenAI-compatible SSE upstream and a real `bbox proxy` (`--policy
-observe --no-ui`), compares direct vs. proxied chunk arrival times and writes the result table to
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). Latest measured numbers are recorded there — nothing is
-hard-coded in this README.
+observe --no-ui`). Each mock chunk carries its high-resolution send timestamp (`sent_at_ms`);
+the client compares the direct and proxied transit delay of every chunk on the same host clock
+and reports the added per-chunk overhead (p50 / p95 / p99). Results are written to
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md), which holds the full methodology and history.
+
+Latest measured run (release binary, single loopback run on the build machine; your numbers
+will differ):
+
+| Environment | Chunks × requests | p50 overhead | p95 overhead | p99 overhead | Budget | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Ubuntu 24.04.5 LTS, 4 vCPU, Node v24.22.1, bbox 1.0.0 | 200 × 5 | 0.09 ms | 0.36 ms | 1.24 ms | p95 < 4 ms | ✅ PASS |
 
 ## Security & zero telemetry
 
@@ -302,10 +316,15 @@ pwsh -File ./examples/demo-rogue-agent/run-demo.ps1    # Windows / PowerShell 7
 ```
 
 It drives a real wrapped session through five stages: normal edit + snapshot, fake Stripe key
-redacted before reaching the mock LLM upstream, retry/spend loop stopped by the circuit breaker,
-destructive `rm -rf ./sandbox-prod` frozen at the approval gate and denied through the Web API, and
+redacted before reaching the mock LLM upstream, runaway LLM retries stopped by the hard spend cap
+(HTTP 402) and a failing MCP tool retry loop stopped by the loop breaker (`-32003`), destructive
+`rm -rf ./sandbox-prod` frozen at the approval gate and denied through the Web API, and
 `bbox rewind latest` restoring the sandbox with timing printed in milliseconds. Requirements:
 `pwsh` 7 (or bash) and Node 18+ for the mock upstream, plus the built `bbox` binary.
+
+**Interactive demo:** run the demo above and open the embedded Local Web Inspector at
+`http://127.0.0.1:4242` during a wrapped session (`bbox wrap`), or `bbox ui` to inspect past
+sessions. There is no hosted web demo yet; everything runs locally from the single binary.
 
 **"Verified by BLACKBOX" GitHub Action** — attach cost, tool calls, DLP redactions, chain integrity
 and ledger digest to agent-authored PRs:

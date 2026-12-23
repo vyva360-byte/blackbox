@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // Mock OpenAI-compatible SSE upstream for scripts/bench-proxy.ps1 (zero npm dependencies).
 //
 // Emits `--chunks` incremental chat.completion.chunk events separated by `--interval-ms`,

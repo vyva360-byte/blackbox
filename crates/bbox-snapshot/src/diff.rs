@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use similar::{ChangeTag, TextDiff};
 
 use crate::types::DiffFile;

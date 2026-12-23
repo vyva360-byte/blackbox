@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX embedded Local Web Inspector: assets compiled into the binary with
 //! `rust-embed`, plus the local JSON / SSE API served on the same loopback
 //! listener as the LLM proxy.

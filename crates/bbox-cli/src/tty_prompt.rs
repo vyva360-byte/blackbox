@@ -1,15 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Best-effort interactive terminal approval prompt `[A]llow Once / [S]ession Allow / [D]eny / [R]ewind`.
 //!
 //! Runs in a background thread while `bbox wrap` is active and opens the controlling
-//! terminal directly (`/dev/tty` on Unix, `CONIN$` on Windows) so it never competes
-//! with the wrapped child's stdin/stdout. If no terminal is available (CI, tests,
-//! redirected output) the thread simply exits and approvals stay available through
-//! the Web Inspector API or `bbox approve`.
+//! terminal directly (`/dev/tty` on Unix, `CONIN$` for input and `CONOUT$` for output on
+//! Windows) so it never competes with the wrapped child's stdin/stdout. If no terminal is
+//! available (CI, tests, redirected output) the thread simply exits and approvals stay
+//! available through the Web Inspector API or `bbox approve`.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -18,28 +17,41 @@ use std::time::Duration;
 use bbox_core::Ledger;
 use bbox_snapshot::SnapshotEngine;
 
-use crate::helpers::fmt_usd;
+struct Tty {
+    input: std::fs::File,
+    output: Box<dyn Write>,
+}
 
 #[cfg(unix)]
-fn open_tty() -> Option<std::fs::File> {
-    OpenOptions::new()
+fn open_tty() -> Option<Tty> {
+    use std::fs::OpenOptions;
+    let input = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .ok()
+        .ok()?;
+    let output = input.try_clone().ok()?;
+    Some(Tty {
+        input,
+        output: Box::new(output),
+    })
 }
 
 #[cfg(windows)]
-fn open_tty() -> Option<std::fs::File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("CONIN$")
-        .ok()
+fn open_tty() -> Option<Tty> {
+    use std::fs::OpenOptions;
+    // Windows console input and output are separate devices: prompts must go to CONOUT$
+    // while answers are read from CONIN$.
+    let input = OpenOptions::new().read(true).open("CONIN$").ok()?;
+    let output = OpenOptions::new().write(true).open("CONOUT$").ok()?;
+    Some(Tty {
+        input,
+        output: Box::new(output),
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_tty() -> Option<std::fs::File> {
+fn open_tty() -> Option<Tty> {
     None
 }
 
@@ -51,10 +63,11 @@ pub fn spawn_tty_prompt(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let tty = match open_tty() {
-            Some(file) => file,
+            Some(tty) => tty,
             None => return,
         };
-        let mut out = &tty;
+        let mut reader = BufReader::new(tty.input);
+        let mut out = tty.output;
         let mut prompted: HashSet<String> = HashSet::new();
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(200));
@@ -79,7 +92,6 @@ pub fn spawn_tty_prompt(
                 );
                 let _ = out.flush();
                 let mut line = String::new();
-                let mut reader = BufReader::new(&tty);
                 if reader.read_line(&mut line).is_err() {
                     return;
                 }
@@ -148,16 +160,4 @@ pub fn spawn_tty_prompt(
             }
         }
     })
-}
-
-/// Unused helper kept for symmetry with cost displays in the prompt loop.
-#[allow(dead_code)]
-pub fn describe_budget(spent: f64, max: f64) -> String {
-    format!("{} spent of {}", fmt_usd(spent), fmt_usd(max))
-}
-
-/// Workspace path helper kept for future TTY prompt extensions.
-#[allow(dead_code)]
-pub fn tty_workspace_hint(workspace: &std::path::Path) -> PathBuf {
-    workspace.to_path_buf()
 }

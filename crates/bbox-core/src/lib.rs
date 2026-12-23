@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX core domain types, hash chain, SQLite WAL ledger and pricing.
 //!
 //! This crate has no dependency on any other workspace crate.

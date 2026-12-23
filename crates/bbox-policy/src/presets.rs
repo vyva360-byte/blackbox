@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Embedded policy presets. The YAML files in `examples/` are the single source
 //! of truth and are compiled into the binary with `include_str!`.
 

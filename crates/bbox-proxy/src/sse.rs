@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Incremental SSE / JSON usage parser for LLM provider responses.
 //!
 //! The parser consumes raw upstream byte chunks as they arrive (never buffering

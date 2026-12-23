@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Hidden helper subcommands used by tests and demos:
 //! * `bbox mock-mcp` — deterministic MCP stdio server with zero side effects.
 //! * `bbox mock-agent` — deterministic mock CLI agent (`--mode edit|e2e`).

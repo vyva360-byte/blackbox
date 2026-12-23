@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 #requires -Version 7.0
 <#
 .SYNOPSIS

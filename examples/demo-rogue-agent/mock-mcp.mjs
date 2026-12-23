@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // Tiny mock MCP stdio server for the BLACKBOX rogue-agent rescue demo.
 // Zero npm dependencies. Logs only to stderr; stdout carries JSON-RPC lines only.
 //

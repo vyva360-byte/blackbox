@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Optional cloud approval bridge.
 //!
 //! Enabled only when both `BBOX_CLOUD_URL` and `BBOX_CLOUD_TOKEN` are set.

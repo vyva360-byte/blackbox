@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // Deterministic simulated "rogue" coding agent for the BLACKBOX rescue demo.
 // Runs INSIDE `bbox wrap` (started by run-demo.ps1 / run-demo.sh) and uses the
 // injected BBOX_PROXY_URL, BBOX_SESSION_ID, BBOX_POLICY_FILE, BBOX_BIN and

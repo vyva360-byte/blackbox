@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `blackbox.yaml` policy schema, presets, rule matching and evaluation engine.
 
 use std::collections::HashSet;

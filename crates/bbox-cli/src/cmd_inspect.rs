@@ -1,10 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use bbox_core::{now_ms, sha256_hex, short_hash, Approval, Ledger, Session, VERSION};
+use bbox_core::{now_ms, sha256_hex, short_hash, Ledger, Session, VERSION};
 use bbox_policy::PolicyConfig;
 use bbox_proxy::Upstreams;
 use bbox_snapshot::SnapshotEngine;
@@ -543,13 +544,4 @@ pub fn run_approve(args: ApproveArgs) -> Result<i32> {
         }
     }
     Ok(0)
-}
-
-/// Helper kept for human-readable approval rows in logs (used by tests/docs).
-#[allow(dead_code)]
-pub fn describe_approval(approval: &Approval) -> String {
-    format!(
-        "{} [{}] {} — {}",
-        approval.id, approval.status, approval.tool_name, approval.risk_reason
-    )
 }

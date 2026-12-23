@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end proxy tests with mock streaming / JSON upstream LLM servers.
 
 use std::collections::HashMap;

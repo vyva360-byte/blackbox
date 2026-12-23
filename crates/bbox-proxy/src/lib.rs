@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX proxy crate: local LLM SSE reverse proxy, MCP stdio shim and
 //! optional cloud approval bridge.
 

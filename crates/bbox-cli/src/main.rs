@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX (`bbox`) — single binary entrypoint.
 
 mod cmd_inspect;

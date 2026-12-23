@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Fixture runner backing `bbox policy test --file <yaml> --fixture <json>`.
 
 use std::path::{Path, PathBuf};

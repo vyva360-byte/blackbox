@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Human approval gate backed by the shared SQLite ledger so the CLI, the MCP
 //! shim and the local Web UI can coordinate across processes. Timeouts fail
 //! closed (`timed_out`, no decision).

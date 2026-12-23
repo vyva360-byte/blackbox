@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Event-boundary streaming DLP redactor.
 //!
 //! Upstream SSE streams deliver small JSON events (`data: {...}\n\n`). Secrets

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,17 +70,15 @@ pub async fn run(args: WrapArgs) -> Result<i32> {
     let server = spawn_server(listener, state.clone(), !args.no_ui);
     let base = format!("http://127.0.0.1:{port}");
 
+    // Interactive terminal approvals run whenever a controlling TTY exists, even with
+    // --no-ui: the Web Inspector is optional, the approval gate is not.
     let stop = Arc::new(AtomicBool::new(false));
-    let _tty = if args.no_ui {
-        None
-    } else {
-        Some(spawn_tty_prompt(
-            ledger.clone(),
-            session_id.clone(),
-            snapshot.as_ref().map(|(engine, _)| engine.clone()),
-            stop.clone(),
-        ))
-    };
+    let _tty = spawn_tty_prompt(
+        ledger.clone(),
+        session_id.clone(),
+        snapshot.as_ref().map(|(engine, _)| engine.clone()),
+        stop.clone(),
+    );
 
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..])

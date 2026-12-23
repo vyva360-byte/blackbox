@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // Mock OpenAI-compatible upstream for the BLACKBOX rogue-agent rescue demo.
 // Zero npm dependencies. Binds 127.0.0.1 only. Never stores raw request bodies:
 // for each request it records only redaction booleans and a sanitized summary.

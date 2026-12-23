@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX policy firewall: `blackbox.yaml` presets, rule evaluation, DLP
 //! secret redaction, spend/loop circuit breakers and the human approval gate.
 

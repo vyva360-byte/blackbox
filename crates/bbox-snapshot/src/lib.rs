@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX shadow filesystem snapshot engine.
 //!
 //! Records a content-addressed baseline of the workspace, tracks changes over a

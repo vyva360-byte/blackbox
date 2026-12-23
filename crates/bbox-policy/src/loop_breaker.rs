@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Repetitive tool-call and consecutive-error circuit breaker.
 
 use std::collections::{HashMap, VecDeque};

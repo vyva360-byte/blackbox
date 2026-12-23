@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! MCP stdio shim: `bbox mcp-shim -- <command> [args...]`.
 //!
 //! Intercepts newline-delimited JSON-RPC `tools/call` and `resources/read`

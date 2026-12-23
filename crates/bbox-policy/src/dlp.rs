@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Deterministic DLP secret/PII redaction.
 //!
 //! Matches structured secret formats (AWS, Stripe, GitHub, Cloudflare, OpenAI,

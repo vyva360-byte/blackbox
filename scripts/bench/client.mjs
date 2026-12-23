@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
 // SSE streaming latency client for scripts/bench-proxy.ps1 (zero npm dependencies, Node 18+).
 //
 // Sends the same streaming chat completion request directly to the mock upstream and through

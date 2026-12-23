@@ -392,8 +392,12 @@ bindings, and SQLite WAL health.
 **Known limitations.** DLP is deterministic pattern + entropy detection, not a semantic classifier;
 it can miss novel secret formats or over-redact random high-entropy strings. The proxy only covers
 traffic whose base URLs are injected (`bbox wrap`) or explicitly pointed at it. Policy rules operate
-on tool arguments (commands, paths, domains) and do not sandbox arbitrary binaries at the OS level.
-SQLite WAL files should be copied together with the ledger (`bbox doctor`/checkpoint) when backing up.
+on tool arguments (commands, paths, domains) and do not sandbox arbitrary binaries at the OS level;
+they are evaluated by the MCP shim, while the HTTP proxy applies DLP, budget, upstream-failure
+circuit breaking and session halt but not tool rules. The loop breaker state is in memory per
+proxy or shim process: restarting a process resets a tripped breaker (the ledger still records the
+blocked events). SQLite WAL files should be copied together with the ledger (`bbox doctor`/checkpoint)
+when backing up.
 
 ## 10. OSS and commercial cloud boundary
 
@@ -419,8 +423,10 @@ schema.
 The streaming path is designed to add minimal per-chunk overhead: zero-copy chunk pass-through, a
 lightweight SSE parser over `data:` lines, and event-boundary DLP buffering. `scripts/bench-proxy.ps1`
 measures the real proxy against a mock SSE upstream and records p50/p95/p99 per-chunk overhead in
-`docs/BENCHMARKS.md`; the budget is **p95 < 4 ms**. See `docs/BENCHMARKS.md` for methodology and the
-latest measured run.
+`docs/BENCHMARKS.md`; the budget is **p95 < 4 ms**. Each mock chunk embeds a high-resolution send
+timestamp (`sent_at_ms`); the client compares the direct and proxied transit delay of every chunk
+on the same host clock (loopback, two processes on one machine), so upstream timer jitter cancels
+out. See `docs/BENCHMARKS.md` for methodology and the latest measured run.
 
 ## 12. Verification map
 

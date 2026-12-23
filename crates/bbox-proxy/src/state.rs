@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared runtime state for the LLM proxy, MCP shim and embedded Web UI.
 
 use std::collections::HashMap;

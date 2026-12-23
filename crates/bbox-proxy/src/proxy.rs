@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local reverse proxy for LLM provider traffic.
 //!
 //! Route prefixes: `/v1/{provider}/*` where provider is one of `openai`,
