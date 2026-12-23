@@ -214,7 +214,10 @@ impl ProxyState {
         let timeout = opts
             .approval_timeout
             .unwrap_or_else(|| policy.approval_timeout());
-        let approvals = Arc::new(ApprovalManager::new(ledger.clone(), timeout));
+        let approvals = Arc::new(
+            ApprovalManager::new(ledger.clone(), timeout)
+                .with_fail_closed(policy.config().approvals.fail_closed),
+        );
         let bus = EventBus::new(512);
         let upstreams = Upstreams::from_env_and_overrides(&opts.upstream_overrides);
         let http = reqwest::Client::builder()

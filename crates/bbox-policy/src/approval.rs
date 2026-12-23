@@ -74,16 +74,26 @@ pub struct ApprovalManager {
     ledger: Arc<Ledger>,
     timeout: Duration,
     poll_interval: Duration,
+    fail_closed: bool,
 }
 
 impl ApprovalManager {
     /// Create a manager with the given default timeout (default poll: 50 ms).
+    /// Timeouts fail closed unless changed with [`Self::with_fail_closed`].
     pub fn new(ledger: Arc<Ledger>, timeout: Duration) -> Self {
         Self {
             ledger,
             timeout,
             poll_interval: Duration::from_millis(50),
+            fail_closed: true,
         }
+    }
+
+    /// Configure timeout behavior. `true` (default) denies on timeout;
+    /// `false` approves once so a missing operator does not wedge the agent.
+    pub fn with_fail_closed(mut self, fail_closed: bool) -> Self {
+        self.fail_closed = fail_closed;
+        self
     }
 
     /// Override the ledger polling interval used by [`ApprovalManager::wait`].
@@ -196,12 +206,21 @@ impl ApprovalManager {
             if approval.status == "pending" {
                 let now = now_ms();
                 if now >= approval.expires_at_ms {
-                    self.ledger.expire_approval(id, now)?;
-                    let expired = self.ledger.get_approval(id)?.unwrap_or(approval);
+                    if self.fail_closed {
+                        self.ledger.expire_approval(id, now)?;
+                        let expired = self.ledger.get_approval(id)?.unwrap_or(approval);
+                        return Ok(ApprovalOutcome {
+                            approval: expired,
+                            decision: None,
+                            timed_out: true,
+                        });
+                    }
+                    self.ledger.expire_approval_allow(id, now)?;
+                    let allowed = self.ledger.get_approval(id)?.unwrap_or(approval);
                     return Ok(ApprovalOutcome {
-                        approval: expired,
-                        decision: None,
-                        timed_out: true,
+                        decision: ApprovalDecision::from_approval(&allowed),
+                        approval: allowed,
+                        timed_out: false,
                     });
                 }
                 tokio::time::sleep(self.poll_interval).await;

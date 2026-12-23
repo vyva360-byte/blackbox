@@ -519,7 +519,10 @@ pub async fn run_mcp_shim(opts: McpShimOptions) -> Result<i32, ProxyError> {
     let timeout = opts
         .approval_timeout
         .unwrap_or_else(|| engine.approval_timeout());
-    let approvals = Arc::new(ApprovalManager::new(ledger.clone(), timeout));
+    let approvals = Arc::new(
+        ApprovalManager::new(ledger.clone(), timeout)
+            .with_fail_closed(engine.config().approvals.fail_closed),
+    );
 
     let mut child = Command::new(&opts.command[0])
         .args(&opts.command[1..])
