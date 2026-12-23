@@ -451,7 +451,7 @@ pub fn run_export(args: ExportArgs) -> Result<i32> {
     let (_home, ledger) = open_default_ledger()?;
     let session = ledger.resolve_session(Some(&args.session))?;
     let stats = ledger.session_stats(&session.id)?;
-    let mut body = serde_json::json!({
+    let body = serde_json::json!({
         "schema": "blackbox.session.v1",
         "generated_at_ms": now_ms(),
         "session": stats.session,
@@ -461,10 +461,33 @@ pub fn run_export(args: ExportArgs) -> Result<i32> {
         "redacted_count": stats.redacted_count,
         "chain": stats.chain,
     });
-    let digest = sha256_hex(serde_json::to_string(&body)?.as_bytes());
+    // `digest_basis` is the exact compact JSON string that `digest` covers.
+    // Shipping it makes verification independent of cross-language JSON
+    // number/ordering differences.
+    let digest_basis = serde_json::to_string(&body)?;
+    let digest = sha256_hex(digest_basis.as_bytes());
+    let mut body = body;
+    body["digest_basis"] = serde_json::Value::String(digest_basis);
     body["digest"] = serde_json::Value::String(digest);
     if args.include_events {
-        body["events"] = serde_json::to_value(ledger.list_events(&session.id, None)?)?;
+        let events = ledger.list_events(&session.id, None)?;
+        // Canonical event digest: pipe-delimited fields, identical in any
+        // language, so external verifiers never depend on float formatting.
+        let mut canonical = String::new();
+        for event in &events {
+            canonical.push_str(&format!(
+                "{}|{}|{}|{}|{}|{}\n",
+                event.seq,
+                event.ts_ms,
+                event.kind,
+                event.prev_hash,
+                event.event_hash,
+                event.payload_json
+            ));
+        }
+        let events_digest = sha256_hex(canonical.as_bytes());
+        body["events_digest"] = serde_json::Value::String(events_digest);
+        body["events"] = serde_json::to_value(events)?;
     }
     let text = serde_json::to_string_pretty(&body)?;
     match &args.out {

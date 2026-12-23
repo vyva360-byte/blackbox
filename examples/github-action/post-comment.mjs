@@ -120,8 +120,102 @@ const stats = {
   chain_head: typeof chain.head_hash === 'string' ? chain.head_hash : '',
   chain_error: typeof chain.error === 'string' ? chain.error : null,
 };
+
+// Independent integrity checks. `bbox export` ships `digest_basis`, the
+// exact compact JSON string covered by `digest`, plus a pipe-delimited
+// `events_digest`. Both are verifiable without re-serializing JSON, so
+// number formatting and key order cannot cause false results.
+function canonicalExportBody(obj) {
+  const copy = { ...obj };
+  delete copy.digest;
+  delete copy.digest_basis;
+  delete copy.events;
+  delete copy.events_digest;
+  return JSON.stringify(copy);
+}
+const digestBasis = typeof data.digest_basis === 'string' ? data.digest_basis : null;
+const computedDigest = digestBasis
+  ? sha256(digestBasis)
+  : sha256(canonicalExportBody(data));
 const reportedDigest =
-  typeof data.digest === 'string' && /^[0-9a-f]{64}$/i.test(data.digest) ? data.digest.toLowerCase() : fileSha256;
+  typeof data.digest === 'string' && /^[0-9a-f]{64}$/i.test(data.digest)
+    ? data.digest.toLowerCase()
+    : fileSha256;
+// When digest_basis is present it must also match the displayed body.
+let digestCoversBody = true;
+if (digestBasis) {
+  try {
+    const parsed = JSON.parse(digestBasis);
+    digestCoversBody =
+      JSON.stringify(parsed) === JSON.stringify(JSON.parse(canonicalExportBody(data)));
+  } catch {
+    digestCoversBody = false;
+  }
+}
+const digestVerified = computedDigest === reportedDigest && digestCoversBody;
+
+const events = Array.isArray(data.events) ? data.events : null;
+let chainVerified = null;
+let computedEventsDigest = null;
+let chainFailure = null;
+if (events) {
+  let prev = '0'.repeat(64);
+  let ok = true;
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') {
+      ok = false;
+      chainFailure = `event ${i} is not an object`;
+      break;
+    }
+    const seq = String(ev.seq);
+    const ts = String(ev.ts_ms);
+    const kind = String(ev.kind ?? '');
+    const payload = typeof ev.payload_json === 'string' ? ev.payload_json : '';
+    const expected = sha256(`${ev.prev_hash}${seq}${ts}${kind}${payload}`);
+    if (ev.prev_hash !== prev) {
+      ok = false;
+      chainFailure = `event ${i} prev_hash does not link to the previous event`;
+      break;
+    }
+    if (expected !== ev.event_hash) {
+      ok = false;
+      chainFailure = `event ${i} hash mismatch (tampered payload or metadata)`;
+      break;
+    }
+    prev = ev.event_hash;
+  }
+  if (ok && stats.chain_events !== events.length) {
+    ok = false;
+    chainFailure = `chain event count ${stats.chain_events} != exported events ${events.length}`;
+  }
+  if (ok && stats.chain_head && prev !== stats.chain_head) {
+    ok = false;
+    chainFailure = 'exported events do not reach the reported chain head';
+  }
+  chainVerified = ok;
+  if (typeof data.events_digest === 'string') {
+    const canonical = events
+      .map(
+        (ev) =>
+          `${ev.seq}|${ev.ts_ms}|${ev.kind}|${ev.prev_hash}|${ev.event_hash}|${ev.payload_json}\n`,
+      )
+      .join('');
+    computedEventsDigest = sha256(canonical);
+    if (computedEventsDigest !== data.events_digest.toLowerCase()) {
+      chainVerified = false;
+      chainFailure = 'events_digest mismatch';
+    }
+  }
+  if (!ok && !stats.chain_error) {
+    stats.chain_valid = false;
+    stats.chain_error = chainFailure;
+  }
+}
+if (!digestVerified) {
+  stats.chain_valid = false;
+  stats.chain_error = 'export digest mismatch';
+}
 const shortDigest = (h) => (h ? h.slice(0, 12) : 'n/a');
 const fmtUsd = (v) => `$${v.toFixed(v >= 1 ? 2 : 4)}`;
 
@@ -160,6 +254,10 @@ const attestation = {
   ...stats,
   secrets_leaked: 0,
   dlp_active: true,
+  // Results of the independent checks this action just performed:
+  digest_verified: digestVerified,
+  chain_verified: chainVerified,
+  events_digest: computedEventsDigest,
   export_digest: reportedDigest,
   export_file_sha256: fileSha256,
   attestation_comment_marker: MARKER,
