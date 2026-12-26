@@ -163,15 +163,26 @@ if (events) {
   let ok = true;
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    if (!ev || typeof ev !== 'object') {
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) {
       ok = false;
       chainFailure = `event ${i} is not an object`;
       break;
     }
+    // Rust EventRecord uses i64 numbers and string fields; reject values
+    // JavaScript cannot represent exactly and avoid coercing untrusted records.
+    if (!Number.isSafeInteger(ev.seq) || ev.seq < 1 ||
+        !Number.isSafeInteger(ev.ts_ms) ||
+        typeof ev.kind !== 'string' || typeof ev.payload_json !== 'string' ||
+        typeof ev.prev_hash !== 'string' || !/^[0-9a-f]{64}$/.test(ev.prev_hash) ||
+        typeof ev.event_hash !== 'string' || !/^[0-9a-f]{64}$/.test(ev.event_hash)) {
+      ok = false;
+      chainFailure = `event ${i} has invalid ledger fields`;
+      break;
+    }
     const seq = String(ev.seq);
     const ts = String(ev.ts_ms);
-    const kind = String(ev.kind ?? '');
-    const payload = typeof ev.payload_json === 'string' ? ev.payload_json : '';
+    const kind = ev.kind;
+    const payload = ev.payload_json;
     const expected = sha256(`${ev.prev_hash}${seq}${ts}${kind}${payload}`);
     if (ev.prev_hash !== prev) {
       ok = false;
@@ -194,7 +205,8 @@ if (events) {
     chainFailure = 'exported events do not reach the reported chain head';
   }
   chainVerified = ok;
-  if (typeof data.events_digest === 'string') {
+  // Only serialize an event chain that passed structural and link validation.
+  if (ok && typeof data.events_digest === 'string') {
     const canonical = events
       .map(
         (ev) =>
@@ -207,9 +219,9 @@ if (events) {
       chainFailure = 'events_digest mismatch';
     }
   }
-  if (!ok && !stats.chain_error) {
+  if (chainVerified === false) {
     stats.chain_valid = false;
-    stats.chain_error = chainFailure;
+    stats.chain_error = chainFailure || stats.chain_error || 'hash chain verification failed';
   }
 }
 if (!digestVerified) {
