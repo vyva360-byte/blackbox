@@ -11,7 +11,7 @@ inputs:
   session-export:
     description: >-
       Path to the session export JSON produced by
-      `bbox export --session latest --out blackbox-session.json`.
+      `bbox export --session latest --include-events --out blackbox-session.json`.
     required: true
   github-token:
     description: 'Token used to create or update the pull request comment.'
@@ -22,7 +22,7 @@ inputs:
     required: false
     default: 'true'
   fail-on-invalid-chain:
-    description: 'Fail the step when the SHA-256 ledger hash chain in the export is invalid.'
+    description: 'Fail the step when the verified ledger hash chain or export digest is invalid.'
     required: false
     default: 'true'
 

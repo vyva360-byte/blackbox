@@ -140,7 +140,7 @@ bbox diff latest --json                              # modified / created / dele
 bbox rewind latest --dry-run                         # preview atomic rollback
 bbox rewind latest                                   # restore pre-session state
 bbox doctor --verify-chain --audit-egress            # health + zero-telemetry check
-bbox export --session latest --out session.json      # signed-for-CI session summary
+bbox export --session latest --include-events --out session.json  # CI session summary + events for offline chain checks
 ```
 
 While a session runs, the Local Web Inspector at `http://127.0.0.1:4242` shows the live timeline, spend gauge,

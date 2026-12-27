@@ -136,7 +136,7 @@ Every wrapped process receives: `BBOX_SESSION_ID`, `BBOX_HOME`, `BBOX_PROXY_URL`
 | `bbox policy validate --file blackbox.yaml` | Validate YAML, regexes, globs and numeric bounds. |
 | `bbox policy test --file blackbox.yaml --fixture <fixture.json>` | Replay a fixture of synthetic tool calls and assert expected decisions/redactions. |
 | `bbox doctor [--verify-chain] [--audit-egress] [--json]` | Ledger/WAL/chain health, policy sanity, loopback bindings and zero-telemetry egress audit. |
-| `bbox export [--session <id\|latest>] [--out <file>]` | Write a `blackbox.session.v1` export (totals, stats, chain, digest) for CI attestation. |
+| `bbox export [--session <id\|latest>] [--include-events] [--out <file>]` | Write a `blackbox.session.v1` export (totals, stats, chain, digest) for CI attestation. Add `--include-events` to embed the event records and `events_digest` so the GitHub Action can verify the chain offline. |
 | `bbox approve <id> --allow-once \| --allow-session \| --deny` | Decide a pending approval from a script or terminal. |
 | `bbox mcp-shim [--policy <spec>] [--budget <usd>] -- <command> [args…]` | MCP JSON-RPC stdio gate + logger in front of any MCP server. |
 
@@ -333,7 +333,7 @@ and ledger digest to agent-authored PRs:
 ```yaml
 - uses: vyva360-byte/blackbox/examples/github-action@main
   with:
-    session-export: blackbox-session.json   # from: bbox export --session latest --out blackbox-session.json
+    session-export: blackbox-session.json   # from: bbox export --session latest --include-events --out blackbox-session.json
 ```
 
 See [examples/github-action/README.md](examples/github-action/README.md).

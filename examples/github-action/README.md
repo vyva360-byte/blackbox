@@ -7,8 +7,12 @@ hash-chain integrity.
 The action reads a session export created locally by the BLACKBOX CLI:
 
 ```powershell
-bbox export --session latest --out blackbox-session.json
+bbox export --session latest --include-events --out blackbox-session.json
 ```
+
+`--include-events` embeds the ledger event records in the export so the action can verify the
+hash chain and `events_digest` offline. Without it, the action checks only the export digest and
+records `chain_verified: null`.
 
 ## Usage
 
@@ -41,11 +45,15 @@ jobs:
 The action:
 
 1. Validates that the export uses schema `blackbox.session.v1`.
-2. Writes `blackbox-attestation.json` in the working directory and appends the badge to
+2. Recomputes the export digest and, when `events` are present, every event hash, `prev_hash`
+   link, event count, chain head and `events_digest`. Malformed or tampered records fail closed:
+   the attestation records `chain_valid: false` and `chain_verified: false`.
+3. Writes `blackbox-attestation.json` in the working directory and appends the badge to
    `$GITHUB_STEP_SUMMARY`.
-3. Creates a PR comment tagged with `<!-- BLACKBOX-ATTESTATION -->`, or updates the existing
+4. Creates a PR comment tagged with `<!-- BLACKBOX-ATTESTATION -->`, or updates the existing
    one on later runs.
-4. Fails the step when `chain.valid` is `false` (unless `fail-on-invalid-chain: 'false'`).
+5. Fails the step when `chain.valid` is `false` (unless `fail-on-invalid-chain: 'false'`, which
+   still writes an INVALID attestation with `chain_valid: false`).
 
 Example comment:
 
@@ -69,6 +77,14 @@ The helper is zero-dependency Node 18+ (`post-comment.mjs`). Run it against any 
 
 ```powershell
 node examples/github-action/post-comment.mjs --export path/to/blackbox-session.json --no-comment
+```
+
+Run the offline attestation integrity regression tests (13 cases, synthetic data, no token or
+network required):
+
+```powershell
+node --check examples/github-action/post-comment.mjs
+node --test examples/github-action/post-comment.test.mjs
 ```
 
 Optional flags: `--no-comment`, `--no-fail-on-invalid-chain`, `--attestation-out <path>`.
