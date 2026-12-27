@@ -10,9 +10,9 @@ The action reads a session export created locally by the BLACKBOX CLI:
 bbox export --session latest --include-events --out blackbox-session.json
 ```
 
-`--include-events` embeds the ledger event records in the export so the action can verify the
-hash chain and `events_digest` offline. Without it, the action checks only the export digest and
-records `chain_verified: null`.
+`--include-events` is required: it embeds the ledger event records in the export so the action can
+verify the hash chain and `events_digest` offline. An export without events is rejected as
+INVALID because the chain cannot be verified.
 
 ## Usage
 
@@ -45,9 +45,10 @@ jobs:
 The action:
 
 1. Validates that the export uses schema `blackbox.session.v1`.
-2. Recomputes the export digest and, when `events` are present, every event hash, `prev_hash`
-   link, event count, chain head and `events_digest`. Malformed or tampered records fail closed:
-   the attestation records `chain_valid: false` and `chain_verified: false`.
+2. Recomputes the export digest and verifies the embedded events: every event hash, `prev_hash`
+   link, event count, chain head and `events_digest`. Exports without events, malformed
+   containers or records, and tampered values fail closed: the attestation records
+   `chain_valid: false` and `chain_verified: false`.
 3. Writes `blackbox-attestation.json` in the working directory and appends the badge to
    `$GITHUB_STEP_SUMMARY`.
 4. Creates a PR comment tagged with `<!-- BLACKBOX-ATTESTATION -->`, or updates the existing
@@ -73,18 +74,18 @@ Example comment:
 
 ## Local test
 
-The helper is zero-dependency Node 18+ (`post-comment.mjs`). Run it against any export:
+The helper is zero-dependency Node 18+ (`post-comment.mjs`). Run it against an export created
+with `--include-events`:
 
 ```powershell
 node examples/github-action/post-comment.mjs --export path/to/blackbox-session.json --no-comment
 ```
 
-Run the offline attestation integrity regression tests (13 cases, synthetic data, no token or
-network required):
+Run the offline attestation regression tests (synthetic data, no token or network required):
 
 ```powershell
 node --check examples/github-action/post-comment.mjs
-node --test examples/github-action/post-comment.test.mjs
+node --test examples/github-action/post-comment.test.mjs examples/github-action/post-comment.contract.test.mjs
 ```
 
 Optional flags: `--no-comment`, `--no-fail-on-invalid-chain`, `--attestation-out <path>`.

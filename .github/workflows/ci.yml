@@ -65,7 +65,7 @@ jobs:
       - name: GitHub Action attestation integrity tests
         run: |
           node --check examples/github-action/post-comment.mjs
-          node --test examples/github-action/post-comment.test.mjs
+          node --test examples/github-action/post-comment.test.mjs examples/github-action/post-comment.contract.test.mjs
 
       - name: Build release binary
         run: cargo build --release --locked -p bbox-cli

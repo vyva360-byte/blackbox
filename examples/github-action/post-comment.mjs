@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // "Verified by BLACKBOX" — zero-dependency Node 18+ helper for the composite action.
 //
-// Reads a `bbox export` session file (schema `blackbox.session.v1`), writes an attestation JSON,
+// Reads a `bbox export --include-events` session file (schema `blackbox.session.v1`), writes an attestation JSON,
 // appends a summary to $GITHUB_STEP_SUMMARY, prints a Markdown badge, and creates or updates a
 // marker-tagged pull request comment through the GitHub REST API.
 //
@@ -154,11 +154,29 @@ if (digestBasis) {
 }
 const digestVerified = computedDigest === reportedDigest && digestCoversBody;
 
+const eventsKeyPresent = Object.prototype.hasOwnProperty.call(data, 'events');
 const events = Array.isArray(data.events) ? data.events : null;
 let chainVerified = null;
 let computedEventsDigest = null;
 let chainFailure = null;
-if (events) {
+
+// Structural validation of the chain metadata. `bbox export` emits an integer
+// event count and a 64-hex head hash; reject values that were coerced or stripped.
+let chainMetadataFailure = null;
+if (!Number.isSafeInteger(chain.events) || chain.events < 0) {
+  chainMetadataFailure = 'chain.events is not a non-negative safe integer';
+} else if (typeof chain.head_hash !== 'string' || !/^[0-9a-f]{64}$/.test(chain.head_hash)) {
+  chainMetadataFailure = 'chain.head_hash is not a 64-character lowercase hex digest';
+} else if (chain.error !== undefined && chain.error !== null && typeof chain.error !== 'string') {
+  chainMetadataFailure = 'chain.error is not a string';
+} else if (chain.valid === true && typeof chain.error === 'string') {
+  chainMetadataFailure = 'chain metadata is inconsistent (valid with an error)';
+}
+
+if (chainMetadataFailure) {
+  chainVerified = false;
+  chainFailure = chainMetadataFailure;
+} else if (events) {
   let prev = '0'.repeat(64);
   let ok = true;
   for (let i = 0; i < events.length; i += 1) {
@@ -196,37 +214,51 @@ if (events) {
     }
     prev = ev.event_hash;
   }
-  if (ok && stats.chain_events !== events.length) {
+  if (ok && chain.events !== events.length) {
     ok = false;
-    chainFailure = `chain event count ${stats.chain_events} != exported events ${events.length}`;
+    chainFailure = `chain event count ${chain.events} != exported events ${events.length}`;
   }
-  if (ok && stats.chain_head && prev !== stats.chain_head) {
+  if (ok && prev !== chain.head_hash) {
     ok = false;
     chainFailure = 'exported events do not reach the reported chain head';
   }
-  chainVerified = ok;
-  // Only serialize an event chain that passed structural and link validation.
-  if (ok && typeof data.events_digest === 'string') {
-    const canonical = events
-      .map(
-        (ev) =>
-          `${ev.seq}|${ev.ts_ms}|${ev.kind}|${ev.prev_hash}|${ev.event_hash}|${ev.payload_json}\n`,
-      )
-      .join('');
-    computedEventsDigest = sha256(canonical);
-    if (computedEventsDigest !== data.events_digest.toLowerCase()) {
-      chainVerified = false;
-      chainFailure = 'events_digest mismatch';
+  if (ok) {
+    if (typeof data.events_digest !== 'string' || !/^[0-9a-f]{64}$/.test(data.events_digest)) {
+      ok = false;
+      chainFailure = 'events_digest is missing or invalid';
+    } else {
+      // Only serialize an event chain that passed structural and link validation.
+      const canonical = events
+        .map(
+          (ev) =>
+            `${ev.seq}|${ev.ts_ms}|${ev.kind}|${ev.prev_hash}|${ev.event_hash}|${ev.payload_json}\n`,
+        )
+        .join('');
+      computedEventsDigest = sha256(canonical);
+      if (computedEventsDigest !== data.events_digest) {
+        ok = false;
+        chainFailure = 'events_digest mismatch';
+      }
     }
   }
-  if (chainVerified === false) {
-    stats.chain_valid = false;
-    stats.chain_error = chainFailure || stats.chain_error || 'hash chain verification failed';
+  chainVerified = ok;
+} else {
+  chainVerified = false;
+  if (eventsKeyPresent) {
+    chainFailure = 'events is not an array';
+  } else if (data.events_digest !== undefined && data.events_digest !== null) {
+    chainFailure = 'events_digest present without events';
+  } else {
+    chainFailure = 'export has no events; re-export with --include-events';
   }
+}
+if (chainVerified === false) {
+  stats.chain_valid = false;
+  stats.chain_error = chainFailure || stats.chain_error || 'hash chain verification failed';
 }
 if (!digestVerified) {
   stats.chain_valid = false;
-  stats.chain_error = 'export digest mismatch';
+  stats.chain_error = stats.chain_error || 'export digest mismatch';
 }
 const shortDigest = (h) => (h ? h.slice(0, 12) : 'n/a');
 const fmtUsd = (v) => `$${v.toFixed(v >= 1 ? 2 : 4)}`;
@@ -236,7 +268,9 @@ function mdEscape(value) {
 }
 
 const chainCell = stats.chain_valid
-  ? `✅ valid (${stats.chain_events} events)`
+  ? chainVerified === true
+    ? `✅ valid (${stats.chain_events} events)`
+    : `⚠️ not independently verified — ${mdEscape(stats.chain_error || 'no verified event chain')}`
   : `❌ INVALID — ${mdEscape(stats.chain_error || 'hash chain verification failed')}`;
 
 const commentBody = [
