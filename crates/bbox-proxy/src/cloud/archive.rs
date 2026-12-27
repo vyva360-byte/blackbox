@@ -188,7 +188,7 @@ impl ArchiveEnvelope {
             CloudError::Verification("archive nonce must be 12 bytes".to_string())
         })?;
         let ciphertext = decode_base64(&self.ciphertext)?;
-        let cipher = Aes256Gcm::new_from_slice(key.raw.as_ref())
+        let cipher = Aes256Gcm::new_from_slice(&key.raw[..])
             .map_err(|_| CloudError::Config("invalid AES-256 key".to_string()))?;
         let plaintext = cipher
             .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
@@ -258,7 +258,7 @@ pub fn encrypt_archive_with_nonce(
     nonce: [u8; 12],
     created_at_ms: i64,
 ) -> Result<ArchiveEnvelope, CloudError> {
-    let cipher = Aes256Gcm::new_from_slice(key.raw.as_ref())
+    let cipher = Aes256Gcm::new_from_slice(&key.raw[..])
         .map_err(|_| CloudError::Config("invalid AES-256 key".to_string()))?;
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext)
@@ -408,10 +408,16 @@ mod tests {
         tampered.ciphertext = BASE64.encode(raw);
         assert!(tampered.verify(None).is_err());
 
-        let mut wrong_key = envelope.clone();
-        wrong_key.ciphertext_sha256 = sha256_hex(
-            &BASE64.decode(&wrong_key.ciphertext).unwrap(),
-        );
-        assert!(wrong_key.verify(Some(&key)).is_ok());
+        let mut wrong_key_envelope = envelope.clone();
+        let wrong_key = ArchiveKey::from_base64(&BASE64.encode([4u8; 32])).unwrap();
+        wrong_key_envelope.key_id = wrong_key.key_id().to_string();
+        assert!(wrong_key_envelope.verify(Some(&wrong_key)).is_err());
+
+        let mut tampered_with_new_hash = envelope.clone();
+        let mut raw = BASE64.decode(&tampered_with_new_hash.ciphertext).unwrap();
+        raw[0] ^= 1;
+        tampered_with_new_hash.ciphertext = BASE64.encode(&raw);
+        tampered_with_new_hash.ciphertext_sha256 = sha256_hex(&raw);
+        assert!(tampered_with_new_hash.verify(Some(&key)).is_err());
     }
 }

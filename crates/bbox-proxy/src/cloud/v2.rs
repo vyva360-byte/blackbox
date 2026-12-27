@@ -223,6 +223,17 @@ impl CloudV2Config {
         self.retry_max_delay = max;
         self
     }
+
+    /// Require the tenant binding used for every sync/archive/reconcile
+    /// receipt. Without it a receipt from another org signed by the same key
+    /// could be accepted, so strict operations fail closed.
+    pub fn require_org_id(&self) -> CloudResult<&str> {
+        self.org_id.as_deref().ok_or_else(|| {
+            CloudError::Config(format!(
+                "{CLOUD_ORG_ENV} is required for cloud sync/archive/reconcile"
+            ))
+        })
+    }
 }
 
 fn ensure_secure_or_loopback(url: &reqwest::Url) -> CloudResult<()> {
@@ -436,6 +447,11 @@ pub fn build_sync_request(
             "event count changed while building sync body".to_string(),
         ));
     }
+    if !stats.chain.valid {
+        return Err(CloudError::Verification(
+            "refusing to sync a session with an invalid local hash chain".to_string(),
+        ));
+    }
     let archive_integrity = archive.map(ArchiveEnvelope::integrity);
     if let Some(archive) = archive {
         if archive.session_id != stats.session.id {
@@ -496,9 +512,75 @@ impl SyncRequest {
                 "sync idempotency_key must be 64 lowercase hex characters".to_string(),
             ));
         }
-        if self.session.id.is_empty() || !self.session.chain_valid {
+        if self.session.id.is_empty() || !self.session.chain_valid || !self.summary.chain_valid {
             return Err(CloudError::Verification(
                 "refusing to sync a session with an invalid local hash chain".to_string(),
+            ));
+        }
+        if self
+            .events
+            .iter()
+            .any(|event| event.session_id != self.session.id)
+        {
+            return Err(CloudError::Verification(
+                "sync events contain a different session_id".to_string(),
+            ));
+        }
+        let mut expected_prev = bbox_core::GENESIS_HASH.to_string();
+        for event in &self.events {
+            if event.prev_hash != expected_prev {
+                return Err(CloudError::Verification(format!(
+                    "event #{} prev_hash does not link to the previous event",
+                    event.seq
+                )));
+            }
+            let recomputed = bbox_core::chain_event_hash(
+                &event.prev_hash,
+                event.seq,
+                event.ts_ms,
+                &event.kind,
+                &event.payload_json,
+            );
+            if recomputed != event.event_hash {
+                return Err(CloudError::Verification(format!(
+                    "event #{} hash mismatch",
+                    event.seq
+                )));
+            }
+            expected_prev = event.event_hash.clone();
+        }
+        if let Some(last) = self.events.last() {
+            if last.event_hash != self.session.chain_head {
+                return Err(CloudError::Verification(
+                    "sync chain_head does not match the event chain".to_string(),
+                ));
+            }
+        } else if self.session.chain_head != bbox_core::GENESIS_HASH {
+            return Err(CloudError::Verification(
+                "empty sync must use the genesis chain head".to_string(),
+            ));
+        }
+        let llm_calls = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "llm_call")
+            .count() as i64;
+        let tool_calls = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "tool_call")
+            .count() as i64;
+        let redacted_count: i64 = self.events.iter().map(|event| event.redacted_count).sum();
+        if self.summary.events_count != self.events_count
+            || self.summary.llm_calls != llm_calls
+            || self.summary.tool_calls != tool_calls
+            || self.summary.redacted_count != redacted_count
+            || self.summary.redacted_count != self.session.redacted_count
+            || !self.summary.chain_valid
+            || self.summary.chain_head != self.session.chain_head
+        {
+            return Err(CloudError::Verification(
+                "sync summary does not match the events/session".to_string(),
             ));
         }
         let digest = events_digest(&self.events);
@@ -701,7 +783,7 @@ impl CloudReceipt {
             ));
         }
         if let Some(event_count) = expected.event_count {
-            if self.event_count != event_count {
+            if event_count >= 0 && self.event_count != event_count {
                 return Err(CloudError::Verification(
                     "receipt event_count does not match the request".to_string(),
                 ));
@@ -1051,6 +1133,9 @@ impl CloudV2Client {
             }
             let timestamp = (bbox_core::now_ms() / 1000).to_string();
             let signature = self.hmac(&timestamp, signing, idempotency_key, &body);
+            if !is_hex_64(&signature) {
+                return Err(CloudError::Crypto("HMAC output was not hex".to_string()));
+            }
             let mut request = self
                 .http
                 .request(method.clone(), &url)
@@ -1159,7 +1244,7 @@ impl CloudV2Client {
         let archive = request.integrity.archive.as_ref();
         let expected = ReceiptExpectation {
             kind: "sync",
-            org_id: self.cfg.org_id.as_deref(),
+            org_id: Some(self.cfg.require_org_id()?),
             session_id: &request.session.id,
             idempotency_key: &request.idempotency_key,
             events_digest: Some(&request.events_digest),
@@ -1168,7 +1253,41 @@ impl CloudV2Client {
             ciphertext_sha256: archive.map(|a| a.ciphertext_sha256.as_str()),
             plaintext_sha256: archive.map(|a| a.plaintext_sha256.as_str()),
         };
-        response.receipt.verify(&self.cfg.pinned_public_key, &expected)
+        response.receipt.verify(&self.cfg.pinned_public_key, &expected)?;
+        if let Some(value) = &response.session_id {
+            if value != &request.session.id {
+                return Err(CloudError::Verification(
+                    "sync response session_id does not match request".to_string(),
+                ));
+            }
+        }
+        if let Some(value) = &response.events_digest {
+            if value != &request.events_digest {
+                return Err(CloudError::Verification(
+                    "sync response events_digest does not match request".to_string(),
+                ));
+            }
+        }
+        if let Some(value) = &response.chain_head {
+            if value != &request.session.chain_head {
+                return Err(CloudError::Verification(
+                    "sync response chain_head does not match request".to_string(),
+                ));
+            }
+        }
+        if let Some(value) = response.event_count {
+            if value != request.events_count {
+                return Err(CloudError::Verification(
+                    "sync response event_count does not match request".to_string(),
+                ));
+            }
+        }
+        if response.signature_valid == Some(false) || response.chain_valid == Some(false) {
+            return Err(CloudError::Verification(
+                "sync response reports invalid signature or chain".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolve and validate an upload URL. Tokens are only ever sent to the
@@ -1266,7 +1385,7 @@ impl CloudV2Client {
     ) -> CloudResult<()> {
         let expected = ReceiptExpectation {
             kind: "archive",
-            org_id: self.cfg.org_id.as_deref(),
+            org_id: Some(self.cfg.require_org_id()?),
             session_id: &envelope.session_id,
             idempotency_key,
             events_digest: None,
@@ -1438,7 +1557,7 @@ impl CloudV2Client {
                 let archive = request.integrity.archive.as_ref();
                 let expected = ReceiptExpectation {
                     kind: "sync",
-                    org_id: self.cfg.org_id.as_deref(),
+                    org_id: Some(self.cfg.require_org_id()?),
                     session_id,
                     idempotency_key: &request.idempotency_key,
                     events_digest: Some(&request.events_digest),
@@ -1462,7 +1581,7 @@ impl CloudV2Client {
                 );
                 let expected = ReceiptExpectation {
                     kind: "archive",
-                    org_id: self.cfg.org_id.as_deref(),
+                    org_id: Some(self.cfg.require_org_id()?),
                     session_id,
                     idempotency_key: &idempotency_key,
                     events_digest: None,

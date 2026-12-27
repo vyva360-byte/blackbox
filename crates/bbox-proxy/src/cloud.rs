@@ -12,7 +12,7 @@ use std::time::Duration;
 use bbox_core::{now_ms, Approval, Ledger};
 use serde_json::{json, Value};
 
-pub mod archive;
+pub mod contract;
 pub mod v2;
 
 pub use archive::{
@@ -20,11 +20,12 @@ pub use archive::{
     ARCHIVE_PLAINTEXT_SCHEMA, ARCHIVE_SCHEMA,
 };
 pub use v2::{
+    build_sync_request, events_digest, receipt_payload, sync_idempotency_key,
     ArchiveUploadInfo, ArchiveUploadResponse, CloudError, CloudReceipt, CloudV2Client,
-    CloudV2Config, PinnedPublicKey, PolicyEnvelope, ReconcileArchive, ReconcileResponse,
-    SyncIntegrity, SyncRequest, SyncResponse, SyncSession, SyncSummary, VerifiedPolicy,
-    CLOUD_ORG_ENV, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS, POLICY_PUBLIC_KEY_ENV, POLICY_SCHEMA,
-    RECEIPT_SCHEMA, SYNC_SCHEMA,
+    CloudV2Config, PinnedPublicKey, PolicyEnvelope, ReceiptExpectation, ReconcileArchive,
+    ReconcileResponse, SyncIntegrity, SyncRequest, SyncResponse, SyncSession, SyncSummary,
+    VerifiedPolicy, CLOUD_ORG_ENV, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS,
+    POLICY_PUBLIC_KEY_ENV, POLICY_SCHEMA, RECEIPT_SCHEMA, SYNC_SCHEMA,
 };
 
 /// Cloud control plane connection settings.
@@ -54,6 +55,87 @@ impl CloudConfig {
 /// Returns `None` unless both are non-empty.
 pub fn from_env() -> Option<CloudConfig> {
     CloudConfig::from_env()
+}
+
+/// Validated remote approval state. The cloud response is untrusted input:
+/// never let a contradictory status/decision pair turn a denial into an allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteApprovalDecision {
+    pub status: String,
+    pub decision: String,
+    pub actor: String,
+    pub halt: bool,
+}
+
+/// Validate a cloud approval wait response against the exact local approval.
+/// A timeout is represented as status=timed_out/decision=deny and is applied
+/// through `expire_approval`, not as an ordinary explicit deny.
+pub fn validate_remote_approval(
+    approval: &Approval,
+    state: &Value,
+) -> Option<RemoteApprovalDecision> {
+    let id = state.get("id").and_then(Value::as_str)?;
+    let session_id = state.get("session_id").and_then(Value::as_str)?;
+    let expires_at = state.get("expires_at_ms").and_then(Value::as_i64)?;
+    if id != approval.id
+        || session_id != approval.session_id
+        || expires_at != approval.expires_at_ms
+    {
+        return None;
+    }
+    let status = state.get("status").and_then(Value::as_str)?;
+    let raw_decision = state.get("decision").and_then(Value::as_str);
+    let actor = state
+        .get("decided_by")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if status == "timed_out" {
+            "timeout"
+        } else {
+            "blackbox-cloud"
+        });
+    let decision = match (status, raw_decision) {
+        ("approved", Some("allow_once" | "allow_session")) => raw_decision?,
+        ("approved", None) => "allow_once",
+        ("denied", Some("deny")) => "deny",
+        ("denied", None) => "deny",
+        ("timed_out", Some("deny")) => "deny",
+        ("timed_out", None) => "deny",
+        _ => return None,
+    };
+    let halt = state.get("halt").and_then(Value::as_bool).unwrap_or(false);
+    Some(RemoteApprovalDecision {
+        status: status.to_string(),
+        decision: decision.to_string(),
+        actor: actor.to_string(),
+        halt: halt && status == "denied" && decision == "deny",
+    })
+}
+
+/// Apply an already-validated remote decision to the local ledger.
+pub fn apply_remote_approval(
+    ledger: &Ledger,
+    approval: &Approval,
+    remote: &RemoteApprovalDecision,
+) -> bool {
+    if remote.status == "timed_out" {
+        let now = now_ms();
+        let _ = ledger.expire_approval(&approval.id, now);
+        return ledger
+            .get_approval(&approval.id)
+            .ok()
+            .flatten()
+            .map(|a| a.status == "timed_out" && a.decision.as_deref() == Some("deny"))
+            .unwrap_or(false);
+    }
+    ledger
+        .decide_approval(
+            &approval.id,
+            &remote.decision,
+            &format!("cloud:{}", remote.actor),
+            remote.halt,
+        )
+        .is_ok()
 }
 
 /// Dispatch an approval to the cloud control plane and mirror the remote
@@ -174,22 +256,12 @@ pub async fn dispatch_approval(cfg: CloudConfig, approval: Approval, ledger: Arc
             .and_then(Value::as_str)
             .unwrap_or("pending");
         if matches!(state_status, "approved" | "denied" | "timed_out") {
-            let decision = state.get("decision").and_then(Value::as_str).unwrap_or(
-                if state_status == "approved" {
-                    "allow_once"
-                } else {
-                    "deny"
-                },
-            );
-            let actor = state
-                .get("decided_by")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("blackbox-cloud");
-            let actor_label = format!("cloud:{actor}");
-            let halt = state.get("halt").and_then(Value::as_bool).unwrap_or(false);
-            // Ignore conflict/not-found: local UI or CLI may have decided first.
-            let _ = ledger.decide_approval(&approval.id, decision, &actor_label, halt);
+            let Some(remote) = validate_remote_approval(&approval, &state) else {
+                // Fail closed locally: ignore a mismatched id/session/expiry or a
+                // contradictory status/decision instead of recording an approval.
+                return;
+            };
+            let _ = apply_remote_approval(ledger.as_ref(), &approval, &remote);
             return;
         }
         // Pending after long-poll window: loop and check local state again.

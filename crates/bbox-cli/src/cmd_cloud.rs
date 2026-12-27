@@ -10,7 +10,9 @@ use bbox_proxy::cloud::archive::{
     encrypt_archive, load_archive_envelope, read_outbox_bytes, reconcile_path,
     save_archive_envelope, sync_body_path, sync_response_path, write_outbox_bytes,
 };
-use bbox_proxy::cloud::{ArchiveEnvelope, ArchiveKey, CloudV2Client, CloudV2Config, POLICY_SCHEMA};
+use bbox_proxy::cloud::{
+    ArchiveEnvelope, ArchiveKey, CloudV2Client, CloudV2Config, SyncRequest, POLICY_SCHEMA,
+};
 use serde_json::json;
 
 use crate::helpers::open_default_ledger;
@@ -41,12 +43,24 @@ fn load_saved_sync(home: &Path, session_id: &str) -> Result<Option<(SyncRequest,
     Ok(Some((request, bytes)))
 }
 
-fn save_sync(home: &Path, request: &SyncRequest) -> Result<Vec<u8>> {
-    request.verify_self_consistency()?;
-    let bytes = serde_json::to_vec(request)?;
-    let path = sync_body_path(home, &request.session.id)?;
-    write_outbox_bytes(&path, &bytes)?;
-    Ok(bytes)
+fn ensure_saved_sync_matches_ledger(
+    ledger: &Ledger,
+    session_id: &str,
+    request: &SyncRequest,
+) -> Result<()> {
+    let stats = ledger.session_stats(session_id)?;
+    let events = ledger.list_events(session_id, None)?;
+    let digest = bbox_proxy::cloud::v2::events_digest(&events);
+    if !stats.chain.valid
+        || stats.events_count != request.events_count
+        || stats.chain.head_hash != request.session.chain_head
+        || digest != request.events_digest
+    {
+        bail!(
+            "local ledger has changed since the saved sync body; rerun with --refresh to create a new strict v2 sync"
+        );
+    }
+    Ok(())
 }
 
 fn ensure_archive(
@@ -56,12 +70,6 @@ fn ensure_archive(
     key: &ArchiveKey,
     refresh: bool,
 ) -> Result<Option<(ArchiveEnvelope, Vec<u8>)>> {
-    if !refresh {
-        if let Some((envelope, raw)) = load_archive_envelope(home, session_id)? {
-            envelope.verify(Some(key))?;
-            return Ok(Some((envelope, raw)));
-        }
-    }
     let stats = ledger.session_stats(session_id)?;
     let events = ledger.list_events(session_id, None)?;
     let session = bbox_proxy::cloud::SyncSession {
@@ -88,6 +96,18 @@ fn ensure_archive(
     };
     let digest = bbox_proxy::cloud::v2::events_digest(&events);
     let plaintext = build_archive_plaintext(&session, &summary, &events, &digest)?;
+
+    if !refresh {
+        if let Some((envelope, raw)) = load_archive_envelope(home, session_id)? {
+            envelope.verify(Some(key))?;
+            if envelope.plaintext_sha256 != bbox_core::sha256_hex(&plaintext) {
+                bail!(
+                    "saved archive no longer matches the ledger; rerun with --refresh-archive to intentionally rotate it"
+                );
+            }
+            return Ok(Some((envelope, raw)));
+        }
+    }
     let envelope = encrypt_archive(&plaintext, session_id, key)?;
     let (_, raw) = save_archive_envelope(home, &envelope)?;
     Ok(Some((envelope, raw)))
@@ -141,15 +161,18 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
     let archive = if let Some(key) = &archive_key {
         ensure_archive(&home, &ledger, &session_id, key, cmd.refresh_archive)?
     } else {
-        load_archive_envelope(&home, &session_id)?
+        None
     };
     if let Some((envelope, _)) = &archive {
-        envelope.verify(archive_key.as_ref())?;
+        if let Some(key) = &archive_key {
+            envelope.verify(Some(key))?;
+        }
     }
 
     let saved = load_saved_sync(&home, &session_id)?;
     let request = match saved {
         Some((request, _)) if !cmd.refresh => {
+            ensure_saved_sync_matches_ledger(&ledger, &session_id, &request)?;
             let saved_archive = request.integrity.archive.as_ref();
             match (&archive, saved_archive) {
                 (Some((envelope, _)), Some(descriptor))
@@ -159,10 +182,15 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
                     request
                 }
                 (None, None) => request,
-                _ if cmd.archive => bail!(
-                    "saved sync body and local archive differ; rerun with --refresh to build a new strict v2 body"
+                (Some(_), Some(_)) => bail!(
+                    "saved sync body and local archive differ; rerun with --refresh --refresh-archive"
                 ),
-                _ => request,
+                (Some(_), None) => bail!(
+                    "saved sync body has no archive descriptor; rerun with --refresh"
+                ),
+                (None, Some(_)) => bail!(
+                    "saved sync body requires an archive; rerun with --archive or --refresh"
+                ),
             }
         }
         _ => {
@@ -201,7 +229,7 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
             "ciphertext_bytes": envelope.ciphertext_bytes,
             "plaintext_sha256": envelope.plaintext_sha256,
             "plaintext_bytes": envelope.plaintext_bytes,
-            "retention": upload_response.retention,
+            "retention": upload_response.retention(),
         }));
     }
 
@@ -307,7 +335,7 @@ async fn archive(args: CloudArgs, cmd: CloudArchiveArgs) -> Result<i32> {
         "ciphertext_bytes": envelope.ciphertext_bytes,
         "plaintext_sha256": envelope.plaintext_sha256,
         "plaintext_bytes": envelope.plaintext_bytes,
-        "retention": response.retention,
+        "retention": response.retention(),
     });
     if cmd.json {
         println!("{}", serde_json::to_string_pretty(&output)?);

@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bbox_core::{now_ms, Approval, Ledger, NewApproval};
-use bbox_proxy::cloud::{dispatch_approval, CloudConfig};
+use bbox_proxy::cloud::{
+    apply_remote_approval, dispatch_approval, validate_remote_approval, CloudConfig,
+};
 use bytes::Bytes;
 use serde_json::{json, Value};
 
@@ -181,10 +183,70 @@ async fn cloud_timeout_fails_closed_and_denies_locally() {
     .expect("dispatch_approval timed out");
 
     let local = ledger.get_approval("apr_cloud_to").unwrap().unwrap();
-    assert_eq!(local.status, "denied");
+    assert_eq!(local.status, "timed_out");
     assert_eq!(local.decision.as_deref(), Some("deny"));
-    assert_eq!(local.decided_by.as_deref(), Some("cloud:blackbox-cloud"));
+    assert_eq!(local.decided_by.as_deref(), Some("timeout"));
     assert_eq!(mock.wait_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn remote_approval_validation_rejects_wrong_session_and_contradictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(dir.path()).unwrap();
+    ledger
+        .create_session("s_cloud", "mock", "/tmp", "hash", Some(now_ms()))
+        .unwrap();
+    let approval = pending_approval("apr_validate", &ledger, "s_cloud");
+
+    let mut wrong_session = json!({
+        "id": "apr_validate",
+        "session_id": "s_other",
+        "status": "approved",
+        "decision": "allow_once",
+        "decided_by": "discord",
+        "expires_at_ms": approval.expires_at_ms,
+    });
+    assert!(validate_remote_approval(&approval, &wrong_session).is_none());
+    wrong_session["session_id"] = json!("s_cloud");
+    let valid = validate_remote_approval(&approval, &wrong_session).unwrap();
+    assert_eq!(valid.decision, "allow_once");
+    assert!(apply_remote_approval(&ledger, &approval, &valid));
+
+    let second = pending_approval("apr_validate_2", &ledger, "s_cloud");
+    let contradictory = json!({
+        "id": "apr_validate_2",
+        "session_id": "s_cloud",
+        "status": "denied",
+        "decision": "allow_once",
+        "decided_by": "attacker",
+        "expires_at_ms": second.expires_at_ms,
+    });
+    assert!(validate_remote_approval(&second, &contradictory).is_none());
+
+    let wrong_expiry = json!({
+        "id": "apr_validate_2",
+        "session_id": "s_cloud",
+        "status": "timed_out",
+        "decision": "deny",
+        "decided_by": "timeout",
+        "expires_at_ms": second.expires_at_ms + 1,
+    });
+    assert!(validate_remote_approval(&second, &wrong_expiry).is_none());
+
+    let timeout = json!({
+        "id": "apr_validate_2",
+        "session_id": "s_cloud",
+        "status": "timed_out",
+        "decision": "deny",
+        "decided_by": "timeout",
+        "expires_at_ms": second.expires_at_ms,
+    });
+    let timeout = validate_remote_approval(&second, &timeout).unwrap();
+    assert_eq!(timeout.status, "timed_out");
+    assert!(apply_remote_approval(&ledger, &second, &timeout));
+    let local = ledger.get_approval("apr_validate_2").unwrap().unwrap();
+    assert_eq!(local.status, "timed_out");
+    assert_eq!(local.decided_by.as_deref(), Some("timeout"));
 }
 
 #[tokio::test]
