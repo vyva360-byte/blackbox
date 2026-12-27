@@ -12,6 +12,21 @@ use std::time::Duration;
 use bbox_core::{now_ms, Approval, Ledger};
 use serde_json::{json, Value};
 
+pub mod archive;
+pub mod v2;
+
+pub use archive::{
+    ArchiveEnvelope, ArchiveIntegrity, ArchiveKey, ARCHIVE_ALGORITHM, ARCHIVE_KEY_ENV,
+    ARCHIVE_PLAINTEXT_SCHEMA, ARCHIVE_SCHEMA,
+};
+pub use v2::{
+    ArchiveUploadInfo, ArchiveUploadResponse, CloudError, CloudReceipt, CloudV2Client,
+    CloudV2Config, PinnedPublicKey, PolicyEnvelope, ReconcileArchive, ReconcileResponse,
+    SyncIntegrity, SyncRequest, SyncResponse, SyncSession, SyncSummary, VerifiedPolicy,
+    CLOUD_ORG_ENV, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS, POLICY_PUBLIC_KEY_ENV, POLICY_SCHEMA,
+    RECEIPT_SCHEMA, SYNC_SCHEMA,
+};
+
 /// Cloud control plane connection settings.
 #[derive(Debug, Clone)]
 pub struct CloudConfig {

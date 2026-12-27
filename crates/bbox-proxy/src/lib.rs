@@ -10,7 +10,7 @@ pub mod redact_stream;
 pub mod sse;
 pub mod state;
 
-pub use cloud::CloudConfig;
+pub use cloud::{CloudConfig, CloudV2Client, CloudV2Config};
 pub use error::ProxyError;
 pub use mcp::{run_mcp_shim, McpShimOptions};
 pub use proxy::proxy_router;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! BLACKBOX (`bbox`) — single binary entrypoint.
 
+mod cmd_cloud;
 mod cmd_inspect;
 mod cmd_mcp;
 mod cmd_mock;
@@ -35,6 +36,8 @@ enum Commands {
     Wrap(WrapArgs),
     /// Run the local LLM proxy (with the embedded Web Inspector unless --no-ui)
     Proxy(ProxyArgs),
+    /// Manage and verify the optional cloud control plane
+    Cloud(CloudArgs),
     /// Show recent ledger events
     Log(LogArgs),
     /// Show workspace changes recorded in a session
@@ -233,69 +236,82 @@ pub enum PolicyCmd {
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct DoctorArgs {
-    /// Print per-session hash chain verification results
-    #[arg(long)]
-    pub verify_chain: bool,
-    /// Audit the zero-telemetry egress posture and local port bindings
-    #[arg(long)]
-    pub audit_egress: bool,
-    /// Print JSON
-    #[arg(long)]
-    pub json: bool,
+pub struct CloudArgs {
+    /// Pinned raw Ed25519 public key (base64, 32 bytes); defaults to BBOX_CLOUD_POLICY_PUBLIC_KEY
+    #[arg(long, global = true)]
+    pub public_key: Option<String>,
+    #[command(subcommand)]
+    pub command: CloudCmd,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CloudCmd {
+    /// Signed policy bundle operations
+    Policy {
+        #[command(subcommand)]
+        command: CloudPolicyCmd,
+    },
+    /// Sync a session (strict blackbox.sync.v2) and optionally its encrypted archive
+    Sync(CloudSyncArgs),
+    /// Re-upload a previously encrypted archive envelope
+    Archive(CloudArchiveArgs),
+    /// Reconcile local outbox state with the cloud and verify returned receipts
+    Reconcile(CloudReconcileArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CloudPolicyCmd {
+    /// Fetch and verify the latest org policy bundle
+    Fetch(CloudPolicyFetchArgs),
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct ExportArgs {
+pub struct CloudPolicyFetchArgs {
+    /// Write the verified envelope + parsed policy to this file
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CloudSyncArgs {
     /// Session id or `latest`
     #[arg(long, default_value = "latest")]
     pub session: String,
-    /// Write JSON to this file instead of stdout
+    /// Also encrypt and upload the redacted session archive
     #[arg(long)]
-    pub out: Option<PathBuf>,
-    /// Include the full event list in the export
+    pub archive: bool,
+    /// Rebuild the encrypted archive envelope with a fresh nonce
     #[arg(long)]
-    pub include_events: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct ApproveArgs {
-    /// Approval id (apr_...)
-    pub id: String,
-    /// Allow this single call
+    pub refresh_archive: bool,
+    /// Rebuild the strict v2 sync body from the current ledger
     #[arg(long)]
-    pub allow_once: bool,
-    /// Allow this rule for the rest of the session
-    #[arg(long)]
-    pub allow_session: bool,
-    /// Deny the call
-    #[arg(long)]
-    pub deny: bool,
-    /// Also halt the session (only with --deny)
-    #[arg(long)]
-    pub halt: bool,
-    /// Actor name recorded in the ledger
-    #[arg(long, default_value = "cli")]
-    pub actor: String,
+    pub refresh: bool,
     /// Print JSON
     #[arg(long)]
     pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct McpShimArgs {
-    /// Policy preset or blackbox.yaml path (defaults to BBOX_POLICY_FILE or balanced)
+pub struct CloudArchiveArgs {
+    /// Session id or `latest`
+    #[arg(long, default_value = "latest")]
+    pub session: String,
+    /// Upload URL override (normally read from the saved sync/reconcile response)
     #[arg(long)]
-    pub policy: Option<String>,
-    /// Hard session spend cap in USD (overrides policy)
-    #[arg(long, value_name = "USD")]
-    pub budget: Option<f64>,
-    /// Approval timeout in seconds (overrides policy)
+    pub upload_url: Option<String>,
+    /// Print JSON
     #[arg(long)]
-    pub timeout_secs: Option<u64>,
-    /// MCP server command, placed after `--`
-    #[arg(last = true, required = true, value_name = "COMMAND")]
-    pub command: Vec<String>,
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CloudReconcileArgs {
+    /// Session id or `latest`
+    #[arg(long, default_value = "latest")]
+    pub session: String,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -316,6 +332,7 @@ async fn main() {
         Commands::Diff(args) => cmd_inspect::run_diff(args),
         Commands::Rewind(args) => cmd_inspect::run_rewind(args),
         Commands::Policy(args) => cmd_policy::run(args),
+        Commands::Cloud(args) => cmd_cloud::run(args).await,
         Commands::Doctor(args) => cmd_inspect::run_doctor(args),
         Commands::Export(args) => cmd_inspect::run_export(args),
         Commands::Approve(args) => cmd_inspect::run_approve(args),

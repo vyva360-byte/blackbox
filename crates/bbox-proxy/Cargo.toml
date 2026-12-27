@@ -19,6 +19,17 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Strict cloud v2 crypto. All permissive (BSD-3-Clause/Apache-2.0/MIT), pinned
+# exactly for reproducible release builds. Rust 1.88-compatible.
+base64 = "=0.22.1"
+hex = "=0.4.3"
+sha2 = "=0.10.9"
+getrandom = "=0.2.17"
+subtle = "=2.6.1"
+zeroize = "=1.9.2"
+hmac = "=0.12.1"
+aes-gcm = "=0.10.3"
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast", "zeroize"] }
 
 [dev-dependencies]
 tempfile.workspace = true
