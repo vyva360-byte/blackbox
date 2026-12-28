@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bbox_core::{gen_id, now_ms, Ledger, NewEvent, PolicyAction};
+use bbox_core::{gen_id, now_ms, Approval, Ledger, NewEvent, PolicyAction};
 use bbox_policy::{ApprovalDecision, ApprovalManager, PolicyConfig, PolicyEngine};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -132,6 +132,53 @@ async fn wait_for_response(
     }
 }
 
+fn spawn_cloud_approval_resume(
+    cfg: cloud::CloudConfig,
+    approval: Approval,
+    ledger: Arc<Ledger>,
+    fail_closed: bool,
+) {
+    if approval.status != "pending" || approval.expires_at_ms <= now_ms() + 500 {
+        return;
+    }
+    tokio::spawn(async move {
+        cloud::dispatch_approval(cfg, approval, ledger, fail_closed).await;
+    });
+}
+
+fn resume_pending_cloud_approvals(
+    ledger: &Arc<Ledger>,
+    session_id: &str,
+    cloud: &Option<cloud::CloudConfig>,
+    fail_closed: bool,
+) {
+    let Some(cfg) = cloud.clone() else {
+        return;
+    };
+    if let Ok(pending) = ledger.list_approvals(Some(session_id), Some("pending")) {
+        for approval in pending {
+            spawn_cloud_approval_resume(cfg.clone(), approval, ledger.clone(), fail_closed);
+        }
+    }
+}
+
+fn restored_allow_session(ledger: &Ledger, session_id: &str) -> HashSet<String> {
+    let mut allow_session = HashSet::new();
+    if let Ok(approved) = ledger.list_approvals(Some(session_id), Some("approved")) {
+        for approval in approved {
+            if approval.decision.as_deref() == Some("allow_session") {
+                allow_session.insert(
+                    approval
+                        .rule_name
+                        .clone()
+                        .unwrap_or_else(|| approval.tool_name.clone()),
+                );
+            }
+        }
+    }
+    allow_session
+}
+
 struct ShimContext {
     ledger: Arc<Ledger>,
     engine: Arc<PolicyEngine>,
@@ -141,9 +188,22 @@ struct ShimContext {
     child_stdin: Arc<Mutex<ChildStdin>>,
     cloud: Option<cloud::CloudConfig>,
     allow_session: HashSet<String>,
+    approval_fail_closed: bool,
 }
 
 impl ShimContext {
+    fn resume_cloud_approval(&self, approval: &Approval) {
+        let Some(cfg) = self.cloud.clone() else {
+            return;
+        };
+        spawn_cloud_approval_resume(
+            cfg,
+            approval.clone(),
+            self.ledger.clone(),
+            self.approval_fail_closed,
+        );
+    }
+
     async fn write_stdout(&self, value: &Value) -> Result<(), ProxyError> {
         let line = serde_json::to_string(value)?;
         write_stdout_line(&self.stdout, &line).await?;
@@ -319,8 +379,9 @@ impl ShimContext {
                 if let Some(cfg) = self.cloud.clone() {
                     let ledger = self.ledger.clone();
                     let approval_clone = approval.clone();
+                    let fail_closed = self.approval_fail_closed;
                     tokio::spawn(async move {
-                        cloud::dispatch_approval(cfg, approval_clone, ledger).await;
+                        cloud::dispatch_approval(cfg, approval_clone, ledger, fail_closed).await;
                     });
                 }
                 let outcome = self.approvals.wait(&approval.id).await?;
@@ -567,16 +628,26 @@ pub async fn run_mcp_shim(opts: McpShimOptions) -> Result<i32, ProxyError> {
     // child's stdout reaches EOF.
     drop(resp_tx);
 
+    let allow_session = restored_allow_session(&ledger, &session_id);
+    let cloud = cloud::CloudConfig::from_env();
+    let approval_fail_closed = engine.config().approvals.fail_closed;
     let mut ctx = ShimContext {
-        ledger,
+        ledger: ledger.clone(),
         engine,
         approvals,
         session_id,
         stdout,
         child_stdin: Arc::new(Mutex::new(child_stdin)),
-        cloud: cloud::CloudConfig::from_env(),
-        allow_session: HashSet::new(),
+        cloud,
+        allow_session,
+        approval_fail_closed,
     };
+    resume_pending_cloud_approvals(
+        &ledger,
+        &ctx.session_id,
+        &ctx.cloud,
+        ctx.approval_fail_closed,
+    );
 
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut relay_finished = false;
@@ -634,6 +705,8 @@ pub async fn run_mcp_shim(opts: McpShimOptions) -> Result<i32, ProxyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn jsonrpc_error_shape() {
@@ -656,6 +729,179 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 3), "abc…");
         assert_eq!(truncate_chars("abc", 3), "abc");
         assert_eq!(truncate_chars("héllo wörld", 5), "héllo…");
+    }
+
+    #[test]
+    fn restored_allow_session_uses_persisted_rule_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path()).unwrap());
+        ledger
+            .create_session("s_restart", "mcp", "/tmp", "hash", Some(now_ms()))
+            .unwrap();
+        for (id, tool, rule, decision) in [
+            ("apr_allow_once", "shell.exec", "rule_a", "allow_once"),
+            ("apr_allow_session", "fs.write", "rule_b", "allow_session"),
+            ("apr_denied", "shell.exec", "rule_c", "deny"),
+        ] {
+            ledger
+                .create_approval(&bbox_core::NewApproval {
+                    id: id.to_string(),
+                    session_id: "s_restart".to_string(),
+                    ts_ms: now_ms(),
+                    expires_at_ms: now_ms() + 30_000,
+                    tool_name: tool.to_string(),
+                    summary: "restart fixture".to_string(),
+                    risk_reason: "test".to_string(),
+                    payload_json: "{}".to_string(),
+                    rule_name: Some(rule.to_string()),
+                })
+                .unwrap();
+            ledger.decide_approval(id, decision, "test", false).unwrap();
+        }
+        let restored = restored_allow_session(&ledger, "s_restart");
+        assert_eq!(restored.len(), 1);
+        assert!(restored.contains("rule_b"));
+        assert!(!restored.contains("rule_a"));
+        assert!(!restored.contains("rule_c"));
+    }
+
+    #[derive(Clone)]
+    struct RestartCloud {
+        requests: Arc<StdMutex<Vec<Value>>>,
+        waits: Arc<AtomicUsize>,
+    }
+
+    #[tokio::test]
+    async fn restart_redispatches_only_live_pending_approvals() {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let cloud = RestartCloud {
+            requests: Arc::new(StdMutex::new(Vec::new())),
+            waits: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/approvals/request",
+                post(
+                    |State(state): State<RestartCloud>, Json(body): Json<Value>| async move {
+                        let id = body
+                            .get("approval_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("apr_missing")
+                            .to_string();
+                        state.requests.lock().unwrap().push(body);
+                        Json(json!({ "id": id, "status": "pending" }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/approvals/{id}/wait",
+                get(
+                    |State(state): State<RestartCloud>,
+                     axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        state.waits.fetch_add(1, Ordering::SeqCst);
+                        let expires_at_ms = state
+                            .requests
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|body| {
+                                body.get("approval_id").and_then(Value::as_str) == Some(id.as_str())
+                            })
+                            .and_then(|body| body.get("expires_at_ms").and_then(Value::as_i64))
+                            .unwrap_or_else(|| now_ms() + 30_000);
+                        Json(json!({
+                            "id": id,
+                            "session_id": "s_restart",
+                            "status": "approved",
+                            "decision": "allow_session",
+                            "decided_by": "cloud",
+                            "expires_at_ms": expires_at_ms,
+                            "halt": false
+                        }))
+                    },
+                ),
+            )
+            .with_state(cloud.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path()).unwrap());
+        ledger
+            .create_session("s_restart", "mcp", "/tmp", "hash", Some(now_ms()))
+            .unwrap();
+        for (id, expires_at_ms, status) in [
+            ("apr_live", now_ms() + 30_000, "pending"),
+            ("apr_expired", now_ms() - 10_000, "pending"),
+            ("apr_done", now_ms() + 30_000, "approved"),
+        ] {
+            ledger
+                .create_approval(&bbox_core::NewApproval {
+                    id: id.to_string(),
+                    session_id: "s_restart".to_string(),
+                    ts_ms: now_ms(),
+                    expires_at_ms,
+                    tool_name: "shell.exec".to_string(),
+                    summary: "restart fixture".to_string(),
+                    risk_reason: "test".to_string(),
+                    payload_json: "{}".to_string(),
+                    rule_name: Some("destructive_shell_gate".to_string()),
+                })
+                .unwrap();
+            if status != "pending" {
+                ledger
+                    .decide_approval(id, "allow_once", "test", false)
+                    .unwrap();
+            }
+        }
+        let cfg = cloud::CloudConfig {
+            base_url: format!("http://{addr}"),
+            token: "test-token".to_string(),
+        };
+        resume_pending_cloud_approvals(&ledger, "s_restart", &Some(cfg), true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sent = cloud.requests.lock().unwrap().clone();
+            if sent.iter().any(|body| body["approval_id"] == "apr_live") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live approval was not re-dispatched"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(cloud.requests.lock().unwrap().len(), 1);
+        assert_eq!(cloud.requests.lock().unwrap()[0]["approval_id"], "apr_live");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let local = ledger.get_approval("apr_live").unwrap().unwrap();
+            if local.decision.as_deref() == Some("allow_session") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cloud re-dispatch did not decide the approval"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cloud.waits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            ledger.get_approval("apr_expired").unwrap().unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            ledger.get_approval("apr_done").unwrap().unwrap().status,
+            "approved"
+        );
     }
 
     #[test]

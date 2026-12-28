@@ -66,9 +66,7 @@ impl ArchiveKey {
             ))
         })?;
         let raw: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
-            CloudError::Config(format!(
-                "{ARCHIVE_KEY_ENV} must decode to exactly 32 bytes"
-            ))
+            CloudError::Config(format!("{ARCHIVE_KEY_ENV} must decode to exactly 32 bytes"))
         })?;
         let key_id = sha256_hex(&raw);
         Ok(Self {
@@ -141,6 +139,16 @@ impl ArchiveEnvelope {
                 self.algorithm
             )));
         }
+        if self.key_id.len() != 64
+            || !self
+                .key_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(CloudError::Verification(
+                "archive key_id must be 64 lowercase hex characters".to_string(),
+            ));
+        }
         let nonce = decode_base64(&self.nonce)?;
         if nonce.len() != 12 {
             return Err(CloudError::Verification(
@@ -151,6 +159,16 @@ impl ArchiveEnvelope {
         if ciphertext.len() < 16 {
             return Err(CloudError::Verification(
                 "archive ciphertext is shorter than the AES-GCM tag".to_string(),
+            ));
+        }
+        if self.ciphertext_bytes < 16 {
+            return Err(CloudError::Verification(
+                "archive ciphertext_bytes is shorter than the AES-GCM tag".to_string(),
+            ));
+        }
+        if self.plaintext_bytes.checked_add(16) != Some(self.ciphertext_bytes) {
+            return Err(CloudError::Verification(
+                "archive byte lengths are inconsistent with AES-256-GCM".to_string(),
             ));
         }
         if ciphertext.len() as u64 != self.ciphertext_bytes {
@@ -184,9 +202,10 @@ impl ArchiveEnvelope {
             ));
         }
         let nonce = decode_base64(&self.nonce)?;
-        let nonce: [u8; 12] = nonce.as_slice().try_into().map_err(|_| {
-            CloudError::Verification("archive nonce must be 12 bytes".to_string())
-        })?;
+        let nonce: [u8; 12] = nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| CloudError::Verification("archive nonce must be 12 bytes".to_string()))?;
         let ciphertext = decode_base64(&self.ciphertext)?;
         let cipher = Aes256Gcm::new_from_slice(&key.raw[..])
             .map_err(|_| CloudError::Config("invalid AES-256 key".to_string()))?;
@@ -366,6 +385,12 @@ pub fn load_archive_envelope(
             path.display()
         ))
     })?;
+    if envelope.session_id != session_id {
+        return Err(CloudError::Verification(format!(
+            "saved archive envelope belongs to session `{}`, not `{session_id}`",
+            envelope.session_id
+        )));
+    }
     Ok(Some((envelope, bytes)))
 }
 

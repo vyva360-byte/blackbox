@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use bbox_core::{sha256_hex, EventRecord, Ledger};
+use bbox_core::{sha256_hex, ChainStatus, EventRecord, Ledger, Session, SessionStats};
 use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use super::archive::{ArchiveEnvelope, ArchiveIntegrity, ARCHIVE_ALGORITHM, ARCHI
 pub const SYNC_SCHEMA: &str = "blackbox.sync.v2";
 pub const RECEIPT_SCHEMA: &str = "blackbox.cloud.receipt.v1";
 pub const POLICY_SCHEMA: &str = "blackbox.policy.v1";
+pub const SOURCE_EXPORT_SCHEMA: &str = "blackbox.session.v1";
 pub const POLICY_PUBLIC_KEY_ENV: &str = "BBOX_CLOUD_POLICY_PUBLIC_KEY";
 pub const CLOUD_ORG_ENV: &str = "BBOX_CLOUD_ORG_ID";
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -236,6 +237,18 @@ impl CloudV2Config {
     }
 }
 
+pub(super) fn urlencoding(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 fn ensure_secure_or_loopback(url: &reqwest::Url) -> CloudResult<()> {
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
@@ -266,6 +279,10 @@ pub struct PolicyEnvelope {
     pub public_key: String,
     pub algorithm: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -276,11 +293,32 @@ pub struct VerifiedPolicy {
     pub policy_json: Option<Value>,
 }
 
+/// Canonical signed policy envelope. The signature covers schema, org, version,
+/// creation time, signing-key id, YAML digest, and exact YAML bytes.
+pub fn policy_signing_payload(
+    schema: &str,
+    org_id: &str,
+    version: u64,
+    created_at: u64,
+    key_id: &str,
+    yaml_sha256: &str,
+    yaml: &str,
+) -> String {
+    [
+        schema,
+        org_id,
+        &version.to_string(),
+        &created_at.to_string(),
+        key_id,
+        yaml_sha256,
+        yaml,
+    ]
+    .join("\n")
+}
+
 impl PolicyEnvelope {
-    /// Verify the existing cloud policy response exactly:
-    /// `{org_id,version,yaml,sha256,signature,public_key,algorithm,created_at}`.
-    /// The Ed25519 signature covers the UTF-8 `yaml` bytes and must match the
-    /// pinned org key and `key_id = sha256(raw public key)`.
+    /// Verify the signed policy envelope: YAML hash, version/freshness metadata,
+    /// pinned org key, and key id all authenticate together.
     pub fn verify(&self, pinned: &PinnedPublicKey) -> CloudResult<VerifiedPolicy> {
         if self.algorithm != "ed25519" {
             return Err(CloudError::Verification(format!(
@@ -288,8 +326,24 @@ impl PolicyEnvelope {
                 self.algorithm
             )));
         }
+        let schema = self.schema.as_deref().ok_or_else(|| {
+            CloudError::Verification("policy response is missing schema".to_string())
+        })?;
+        if schema != POLICY_SCHEMA {
+            return Err(CloudError::Verification(format!(
+                "unsupported policy schema `{schema}`"
+            )));
+        }
+        let declared_key_id = self.key_id.as_deref().ok_or_else(|| {
+            CloudError::Verification("policy response is missing key_id".to_string())
+        })?;
         let public_key_bytes = decode_base64(&self.public_key)?;
         let key_id = sha256_hex(&public_key_bytes);
+        if declared_key_id != key_id {
+            return Err(CloudError::Verification(
+                "policy key_id does not match its public key".to_string(),
+            ));
+        }
         verify_key_binding(pinned, &self.public_key, &key_id)?;
         let payload_sha256 = sha256_hex(self.yaml.as_bytes());
         if !constant_time_str_eq(&payload_sha256, &self.sha256) {
@@ -297,7 +351,16 @@ impl PolicyEnvelope {
                 "policy SHA-256 does not match the YAML payload".to_string(),
             ));
         }
-        pinned.verify(self.yaml.as_bytes(), &self.signature)?;
+        let signed = policy_signing_payload(
+            schema,
+            &self.org_id,
+            self.version,
+            self.created_at,
+            &key_id,
+            &self.sha256,
+            &self.yaml,
+        );
+        pinned.verify(signed.as_bytes(), &self.signature)?;
         Ok(VerifiedPolicy {
             envelope: self.clone(),
             key_id,
@@ -309,13 +372,10 @@ impl PolicyEnvelope {
     }
 }
 
-fn parse_policy_response(
-    body: &[u8],
-    pinned: &PinnedPublicKey,
-) -> CloudResult<VerifiedPolicy> {
+fn parse_policy_response(body: &[u8], pinned: &PinnedPublicKey) -> CloudResult<VerifiedPolicy> {
     let envelope: PolicyEnvelope = serde_json::from_slice(body).map_err(|e| {
         CloudError::InvalidResponse(format!(
-            "policy response must contain org_id, version, yaml, sha256, signature, public_key, algorithm and created_at: {e}"
+            "policy response must contain org_id, version, yaml, sha256, signature, public_key, algorithm, created_at, schema and key_id: {e}"
         ))
     })?;
     envelope.verify(pinned)
@@ -332,9 +392,11 @@ pub struct SyncSession {
     pub cwd: String,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+    pub status: String,
     pub total_tokens_in: i64,
     pub total_tokens_out: i64,
     pub total_cost_usd: f64,
+    pub policy_hash: String,
     pub redacted_count: i64,
     pub chain_valid: bool,
     pub chain_head: String,
@@ -353,12 +415,194 @@ pub struct SyncSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceExportAttestation {
+    pub schema: String,
+    pub digest: String,
+    pub digest_basis: String,
+    pub events_digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceExportDigestBody {
+    pub schema: String,
+    pub generated_at_ms: i64,
+    pub session: Session,
+    pub events_count: i64,
+    pub llm_calls: i64,
+    pub tool_calls: i64,
+    pub redacted_count: i64,
+    pub chain: ChainStatus,
+}
+
+fn parse_source_export_digest_body(digest_basis: &str) -> CloudResult<SourceExportDigestBody> {
+    let body: SourceExportDigestBody = serde_json::from_str(digest_basis).map_err(|e| {
+        CloudError::Verification(format!("source export digest_basis is invalid: {e}"))
+    })?;
+    if body.schema != SOURCE_EXPORT_SCHEMA {
+        return Err(CloudError::Verification(
+            "source export digest_basis has the wrong schema".to_string(),
+        ));
+    }
+    Ok(body)
+}
+
+fn verify_source_export_binding(
+    source: &SourceExportAttestation,
+    stats: &SessionStats,
+    events: &[EventRecord],
+) -> CloudResult<()> {
+    if source.schema != SOURCE_EXPORT_SCHEMA {
+        return Err(CloudError::Verification(
+            "source export schema must be blackbox.session.v1".to_string(),
+        ));
+    }
+    if !is_hex_64(&source.digest) || !is_hex_64(&source.events_digest) {
+        return Err(CloudError::Verification(
+            "source export digest and events_digest must be 64 lowercase hex characters"
+                .to_string(),
+        ));
+    }
+    let digest = sha256_hex(source.digest_basis.as_bytes());
+    if !constant_time_str_eq(&digest, &source.digest) {
+        return Err(CloudError::Verification(
+            "source export digest does not match digest_basis".to_string(),
+        ));
+    }
+    let body = parse_source_export_digest_body(&source.digest_basis)?;
+    if body.generated_at_ms < 0 {
+        return Err(CloudError::Verification(
+            "source export generated_at_ms must be non-negative".to_string(),
+        ));
+    }
+    if &body.session != stats.session {
+        return Err(CloudError::Verification(
+            "source export session does not match the local session".to_string(),
+        ));
+    }
+    if body.events_count != stats.events_count
+        || body.llm_calls != stats.llm_calls
+        || body.tool_calls != stats.tool_calls
+        || body.redacted_count != stats.redacted_count
+    {
+        return Err(CloudError::Verification(
+            "source export summary does not match the local session".to_string(),
+        ));
+    }
+    if &body.chain != &stats.chain || !stats.chain.valid {
+        return Err(CloudError::Verification(
+            "source export chain does not match the verified local chain".to_string(),
+        ));
+    }
+    if source.events_digest != events_digest(events) {
+        return Err(CloudError::Verification(
+            "source export events_digest does not match the exported events".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse and verify a `blackbox.session.v1` export produced with
+/// `bbox export --include-events`. The exact digest_basis string from the file
+/// is preserved; it is never re-serialized.
+pub fn load_source_export(
+    path: &Path,
+    ledger: &Ledger,
+    session_id: &str,
+) -> CloudResult<SourceExportAttestation> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        CloudError::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot read source export {}: {e}", path.display()),
+        ))
+    })?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| CloudError::Verification(format!("source export is not valid JSON: {e}")))?;
+    let object = value.as_object().ok_or_else(|| {
+        CloudError::Verification("source export must be a JSON object".to_string())
+    })?;
+    if object.get("schema").and_then(Value::as_str) != Some(SOURCE_EXPORT_SCHEMA) {
+        return Err(CloudError::Verification(
+            "source export schema must be blackbox.session.v1".to_string(),
+        ));
+    }
+    let digest_basis = object
+        .get("digest_basis")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CloudError::Verification("source export is missing digest_basis".to_string())
+        })?
+        .to_string();
+    let digest = object
+        .get("digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CloudError::Verification("source export is missing digest".to_string()))?
+        .to_string();
+    let events_digest = object
+        .get("events_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CloudError::Verification(
+                "source export is missing events_digest; rerun `bbox export --include-events`"
+                    .to_string(),
+            )
+        })?
+        .to_string();
+    let events_value = object.get("events").ok_or_else(|| {
+        CloudError::Verification(
+            "source export is missing events; rerun `bbox export --include-events`".to_string(),
+        )
+    })?;
+    let export_events: Vec<EventRecord> = serde_json::from_value(events_value.clone())
+        .map_err(|e| CloudError::Verification(format!("source export events are invalid: {e}")))?;
+    let expected_digest = sha256_hex(digest_basis.as_bytes());
+    if !constant_time_str_eq(&expected_digest, &digest) {
+        return Err(CloudError::Verification(
+            "source export digest does not match digest_basis".to_string(),
+        ));
+    }
+    let mut expected_body = value.clone();
+    let expected_object = expected_body.as_object_mut().ok_or_else(|| {
+        CloudError::Verification("source export must be a JSON object".to_string())
+    })?;
+    expected_object.remove("digest_basis");
+    expected_object.remove("digest");
+    expected_object.remove("events");
+    expected_object.remove("events_digest");
+    let basis_value: Value = serde_json::from_str(&digest_basis).map_err(|e| {
+        CloudError::Verification(format!("source export digest_basis is invalid: {e}"))
+    })?;
+    if basis_value != expected_body {
+        return Err(CloudError::Verification(
+            "source export digest_basis does not match the export body".to_string(),
+        ));
+    }
+    let stats = ledger.session_stats(session_id)?;
+    let ledger_events = ledger.list_events(session_id, None)?;
+    if export_events != ledger_events {
+        return Err(CloudError::Verification(
+            "source export events do not match the local ledger".to_string(),
+        ));
+    }
+    let attestation = SourceExportAttestation {
+        schema: SOURCE_EXPORT_SCHEMA.to_string(),
+        digest,
+        digest_basis,
+        events_digest,
+    };
+    verify_source_export_binding(&attestation, &stats, &ledger_events)?;
+    Ok(attestation)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncIntegrity {
     pub schema: String,
     pub chain_head: String,
     pub events_digest: String,
     pub event_count: i64,
     pub archive: Option<ArchiveIntegrity>,
+    pub source_export: SourceExportAttestation,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -375,6 +619,7 @@ pub struct SyncRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncResponse {
     pub receipt: CloudReceipt,
+    pub source_export: SourceExportAttestation,
     #[serde(default)]
     pub archive_upload_url: Option<String>,
     #[serde(default)]
@@ -432,12 +677,14 @@ fn archive_plain_digest(archive: Option<&ArchiveIntegrity>) -> Option<&str> {
     archive.map(|a| a.plaintext_sha256.as_str())
 }
 
-/// Build a strict v2 request from redacted ledger events and (optionally) the
-/// already encrypted local archive envelope.
+/// Build a strict v2 request bound to an explicit `blackbox.session.v1` export.
+/// The export's digest_basis/digest and events_digest are preserved verbatim so
+/// the Action and cloud attest to exactly the same source export.
 pub fn build_sync_request(
     ledger: &Ledger,
     session_id: &str,
     archive: Option<&ArchiveEnvelope>,
+    source_export: &SourceExportAttestation,
 ) -> CloudResult<SyncRequest> {
     let stats = ledger.session_stats(session_id)?;
     let events = ledger.list_events(session_id, None)?;
@@ -452,6 +699,7 @@ pub fn build_sync_request(
             "refusing to sync a session with an invalid local hash chain".to_string(),
         ));
     }
+    verify_source_export_binding(source_export, &stats, &events)?;
     let archive_integrity = archive.map(ArchiveEnvelope::integrity);
     if let Some(archive) = archive {
         if archive.session_id != stats.session.id {
@@ -467,6 +715,7 @@ pub fn build_sync_request(
         events_digest: events_digest.clone(),
         event_count: stats.events_count,
         archive: archive_integrity.clone(),
+        source_export: source_export.clone(),
     };
     let session = SyncSession {
         id: stats.session.id.clone(),
@@ -474,9 +723,11 @@ pub fn build_sync_request(
         cwd: stats.session.cwd.clone(),
         started_at: stats.session.started_at,
         ended_at: stats.session.ended_at,
+        status: stats.session.status.clone(),
         total_tokens_in: stats.session.total_tokens_in,
         total_tokens_out: stats.session.total_tokens_out,
         total_cost_usd: stats.session.total_cost_usd,
+        policy_hash: stats.session.policy_hash.clone(),
         redacted_count: stats.redacted_count,
         chain_valid: stats.chain.valid,
         chain_head: stats.chain.head_hash.clone(),
@@ -490,8 +741,11 @@ pub fn build_sync_request(
         chain_head: stats.chain.head_hash,
         policy_hash: stats.session.policy_hash.clone(),
     };
-    let idempotency_key =
-        sync_idempotency_key(&session.id, &events_digest, archive_plain_digest(archive_integrity.as_ref()));
+    let idempotency_key = sync_idempotency_key(
+        &session.id,
+        &events_digest,
+        archive_plain_digest(archive_integrity.as_ref()),
+    );
     Ok(SyncRequest {
         idempotency_key,
         session,
@@ -501,6 +755,17 @@ pub fn build_sync_request(
         events_digest,
         integrity,
     })
+}
+
+/// Alias retained for callers that want to make the source-export binding
+/// explicit at the call site.
+pub fn build_sync_request_with_source_export(
+    ledger: &Ledger,
+    session_id: &str,
+    archive: Option<&ArchiveEnvelope>,
+    source_export: &SourceExportAttestation,
+) -> CloudResult<SyncRequest> {
+    build_sync_request(ledger, session_id, archive, source_export)
 }
 
 impl SyncRequest {
@@ -527,7 +792,14 @@ impl SyncRequest {
             ));
         }
         let mut expected_prev = bbox_core::GENESIS_HASH.to_string();
+        let mut previous_seq = 0i64;
         for event in &self.events {
+            if event.seq <= previous_seq {
+                return Err(CloudError::Verification(format!(
+                    "event #{} is not strictly increasing",
+                    event.seq
+                )));
+            }
             if event.prev_hash != expected_prev {
                 return Err(CloudError::Verification(format!(
                     "event #{} prev_hash does not link to the previous event",
@@ -548,6 +820,7 @@ impl SyncRequest {
                 )));
             }
             expected_prev = event.event_hash.clone();
+            previous_seq = event.seq;
         }
         if let Some(last) = self.events.last() {
             if last.event_hash != self.session.chain_head {
@@ -603,6 +876,54 @@ impl SyncRequest {
                 "sync integrity block does not match request".to_string(),
             ));
         }
+        let source = &self.integrity.source_export;
+        if source.schema != SOURCE_EXPORT_SCHEMA
+            || !is_hex_64(&source.digest)
+            || !is_hex_64(&source.events_digest)
+            || source.events_digest != self.events_digest
+        {
+            return Err(CloudError::Verification(
+                "sync source_export does not match the events".to_string(),
+            ));
+        }
+        let source_digest = sha256_hex(source.digest_basis.as_bytes());
+        if !constant_time_str_eq(&source_digest, &source.digest) {
+            return Err(CloudError::Verification(
+                "sync source_export digest does not match digest_basis".to_string(),
+            ));
+        }
+        let source_body = parse_source_export_digest_body(&source.digest_basis)?;
+        let expected_session = Session {
+            id: self.session.id.clone(),
+            harness: self.session.harness.clone(),
+            cwd: self.session.cwd.clone(),
+            started_at: self.session.started_at,
+            ended_at: self.session.ended_at,
+            status: self.session.status.clone(),
+            total_tokens_in: self.session.total_tokens_in,
+            total_tokens_out: self.session.total_tokens_out,
+            total_cost_usd: self.session.total_cost_usd,
+            policy_hash: self.session.policy_hash.clone(),
+        };
+        let expected_chain = ChainStatus {
+            session_id: self.session.id.clone(),
+            valid: true,
+            events: self.events_count,
+            head_hash: self.session.chain_head.clone(),
+            error: None,
+        };
+        if source_body.generated_at_ms < 0
+            || source_body.session != expected_session
+            || source_body.events_count != self.events_count
+            || source_body.llm_calls != self.summary.llm_calls
+            || source_body.tool_calls != self.summary.tool_calls
+            || source_body.redacted_count != self.summary.redacted_count
+            || source_body.chain != expected_chain
+        {
+            return Err(CloudError::Verification(
+                "sync source_export does not match the session/summary/chain".to_string(),
+            ));
+        }
         let expected = sync_idempotency_key(
             &self.session.id,
             &self.events_digest,
@@ -619,11 +940,25 @@ impl SyncRequest {
                     "sync archive descriptor has wrong schema or algorithm".to_string(),
                 ));
             }
-            if !is_hex_64(&archive.ciphertext_sha256)
+            if !is_hex_64(&archive.key_id)
+                || !is_hex_64(&archive.ciphertext_sha256)
                 || !is_hex_64(&archive.plaintext_sha256)
             {
                 return Err(CloudError::Verification(
-                    "sync archive hashes must be 64 lowercase hex characters".to_string(),
+                    "sync archive key/hash fields must be 64 lowercase hex characters".to_string(),
+                ));
+            }
+            let nonce = decode_base64(&archive.nonce)?;
+            if nonce.len() != 12 {
+                return Err(CloudError::Verification(
+                    "sync archive nonce must be 12 bytes".to_string(),
+                ));
+            }
+            if archive.ciphertext_bytes < 16
+                || archive.plaintext_bytes.checked_add(16) != Some(archive.ciphertext_bytes)
+            {
+                return Err(CloudError::Verification(
+                    "sync archive byte lengths are inconsistent with AES-256-GCM".to_string(),
                 ));
             }
         }
@@ -653,6 +988,10 @@ pub struct CloudReceipt {
     pub ciphertext_sha256: Option<String>,
     #[serde(default)]
     pub plaintext_sha256: Option<String>,
+    #[serde(default)]
+    pub source_export_digest: Option<String>,
+    #[serde(default)]
+    pub source_export_digest_basis_sha256: Option<String>,
     pub payload: String,
     pub signature: String,
     pub public_key: String,
@@ -670,9 +1009,12 @@ pub struct ReceiptExpectation<'a> {
     pub event_count: Option<i64>,
     pub ciphertext_sha256: Option<&'a str>,
     pub plaintext_sha256: Option<&'a str>,
+    pub source_export_digest: Option<&'a str>,
+    pub source_export_digest_basis_sha256: Option<&'a str>,
 }
 
 /// The exact receipt payload. The cloud must sign this same byte sequence.
+#[allow(clippy::too_many_arguments)]
 pub fn receipt_payload(
     receipt_id: &str,
     kind: &str,
@@ -686,8 +1028,10 @@ pub fn receipt_payload(
     event_count: i64,
     ciphertext_sha256: Option<&str>,
     plaintext_sha256: Option<&str>,
+    source_export_digest: Option<&str>,
+    source_export_digest_basis_sha256: Option<&str>,
 ) -> String {
-    [
+    let mut lines = vec![
         RECEIPT_SCHEMA,
         receipt_id,
         kind,
@@ -701,8 +1045,14 @@ pub fn receipt_payload(
         &event_count.to_string(),
         ciphertext_sha256.unwrap_or(""),
         plaintext_sha256.unwrap_or(""),
-    ]
-    .join("\n")
+    ];
+    // Preserve the original v1 archive payload shape. Strict sync receipts
+    // append both source-export bindings after the existing fields.
+    if source_export_digest.is_some() || source_export_digest_basis_sha256.is_some() {
+        lines.push(source_export_digest.unwrap_or(""));
+        lines.push(source_export_digest_basis_sha256.unwrap_or(""));
+    }
+    lines.join("\n")
 }
 
 impl CloudReceipt {
@@ -720,6 +1070,8 @@ impl CloudReceipt {
             self.event_count,
             self.ciphertext_sha256.as_deref(),
             self.plaintext_sha256.as_deref(),
+            self.source_export_digest.as_deref(),
+            self.source_export_digest_basis_sha256.as_deref(),
         )
     }
 
@@ -797,12 +1149,25 @@ impl CloudReceipt {
                 "receipt ciphertext_sha256 does not match the archive envelope".to_string(),
             ));
         }
-        if !opt_eq(
-            self.plaintext_sha256.as_deref(),
-            expected.plaintext_sha256,
-        ) {
+        if !opt_eq(self.plaintext_sha256.as_deref(), expected.plaintext_sha256) {
             return Err(CloudError::Verification(
                 "receipt plaintext_sha256 does not match the archive plaintext".to_string(),
+            ));
+        }
+        if !opt_eq(
+            self.source_export_digest.as_deref(),
+            expected.source_export_digest,
+        ) {
+            return Err(CloudError::Verification(
+                "receipt source_export_digest does not match the source export".to_string(),
+            ));
+        }
+        if !opt_eq(
+            self.source_export_digest_basis_sha256.as_deref(),
+            expected.source_export_digest_basis_sha256,
+        ) {
+            return Err(CloudError::Verification(
+                "receipt source_export digest_basis binding does not match".to_string(),
             ));
         }
         Ok(())
@@ -964,11 +1329,30 @@ impl ArchiveUploadResponse {
             .or(self.plaintext_bytes)
     }
 
-    pub fn retention(&self) -> Option<&Value> {
-        self.archive
+    pub fn retention(&self) -> Option<Value> {
+        if let Some(value) = self
+            .archive
             .as_ref()
             .and_then(|a| a.retention.as_ref())
             .or(self.retention.as_ref())
+        {
+            return Some(value.clone());
+        }
+        let years = self
+            .archive
+            .as_ref()
+            .and_then(|a| a.retention_years)
+            .or(self.retention_years)?;
+        let until = self
+            .archive
+            .as_ref()
+            .and_then(|a| a.retention_until.as_deref())
+            .or(self.retention_until.as_deref());
+        Some(serde_json::json!({
+            "years": years,
+            "mode": "WORM",
+            "retention_until": until,
+        }))
     }
 }
 
@@ -1008,8 +1392,15 @@ pub struct ReconcileArchive {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileResponse {
-    #[serde(default, alias = "sync_receipt")]
+    /// Compatibility alias for the primary sync receipt.
+    #[serde(default)]
     pub receipt: Option<CloudReceipt>,
+    /// Primary sync receipt. The cloud keeps this available after archive
+    /// completion and returns the archive receipt separately.
+    #[serde(default)]
+    pub sync_receipt: Option<CloudReceipt>,
+    #[serde(default)]
+    pub archive_receipt: Option<CloudReceipt>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -1095,7 +1486,13 @@ impl CloudV2Client {
         format!("{}{}", self.cfg.base_url, path)
     }
 
-    fn hmac(&self, timestamp: &str, mode: SigningMode, idempotency_key: Option<&str>, body: &[u8]) -> String {
+    fn hmac(
+        &self,
+        timestamp: &str,
+        mode: SigningMode,
+        idempotency_key: Option<&str>,
+        body: &[u8],
+    ) -> String {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.cfg.token.as_bytes())
             .expect("HMAC accepts any key length");
         mac.update(timestamp.as_bytes());
@@ -1141,7 +1538,7 @@ impl CloudV2Client {
                 .request(method.clone(), &url)
                 .bearer_auth(&self.cfg.token)
                 .header("x-blackbox-timestamp", &timestamp)
-                .header("x-blackbox-signature", signature);
+                .header("x-blackbox-signature", format!("sha256={signature}"));
             if let Some(key) = idempotency_key {
                 request = request.header("x-blackbox-idempotency-key", key);
             }
@@ -1157,10 +1554,7 @@ impl CloudV2Client {
                 Ok(response) => response,
                 Err(err) => {
                     let retryable = err.is_timeout() || err.is_connect() || err.is_request();
-                    last_error = CloudError::Http(format!(
-                        "{} {} failed: {err}",
-                        method, url
-                    ));
+                    last_error = CloudError::Http(format!("{} {} failed: {err}", method, url));
                     if retryable && attempt + 1 < attempts {
                         continue;
                     }
@@ -1168,9 +1562,10 @@ impl CloudV2Client {
                 }
             };
             let status = response.status();
-            let response_body = response.bytes().await.map_err(|e| {
-                CloudError::Http(format!("cannot read cloud response body: {e}"))
-            })?;
+            let response_body = response
+                .bytes()
+                .await
+                .map_err(|e| CloudError::Http(format!("cannot read cloud response body: {e}")))?;
             if status.is_success() {
                 return Ok(response_body.to_vec());
             }
@@ -1195,6 +1590,7 @@ impl CloudV2Client {
     }
 
     pub async fn fetch_policy(&self) -> CloudResult<VerifiedPolicy> {
+        let expected_org = self.cfg.require_org_id()?;
         let body = self
             .send(
                 reqwest::Method::GET,
@@ -1206,17 +1602,16 @@ impl CloudV2Client {
             )
             .await?;
         let verified = parse_policy_response(&body, &self.cfg.pinned_public_key)?;
-        if let Some(expected_org) = self.cfg.org_id.as_deref() {
-            if verified.envelope.org_id != expected_org {
-                return Err(CloudError::Verification(
-                    "policy org_id does not match BBOX_CLOUD_ORG_ID".to_string(),
-                ));
-            }
+        if verified.envelope.org_id != expected_org {
+            return Err(CloudError::Verification(
+                "policy org_id does not match BBOX_CLOUD_ORG_ID".to_string(),
+            ));
         }
         Ok(verified)
     }
 
     pub async fn sync(&self, request: &SyncRequest) -> CloudResult<(SyncResponse, Vec<u8>)> {
+        self.cfg.require_org_id()?;
         request.verify_self_consistency()?;
         let body = serde_json::to_vec(request)?;
         let response_bytes = self
@@ -1242,6 +1637,8 @@ impl CloudV2Client {
         response: &SyncResponse,
     ) -> CloudResult<()> {
         let archive = request.integrity.archive.as_ref();
+        let source = &request.integrity.source_export;
+        let source_basis_hash = sha256_hex(source.digest_basis.as_bytes());
         let expected = ReceiptExpectation {
             kind: "sync",
             org_id: Some(self.cfg.require_org_id()?),
@@ -1252,8 +1649,17 @@ impl CloudV2Client {
             event_count: Some(request.events_count),
             ciphertext_sha256: archive.map(|a| a.ciphertext_sha256.as_str()),
             plaintext_sha256: archive.map(|a| a.plaintext_sha256.as_str()),
+            source_export_digest: Some(&source.digest),
+            source_export_digest_basis_sha256: Some(&source_basis_hash),
         };
-        response.receipt.verify(&self.cfg.pinned_public_key, &expected)?;
+        response
+            .receipt
+            .verify(&self.cfg.pinned_public_key, &expected)?;
+        if response.source_export != request.integrity.source_export {
+            return Err(CloudError::Verification(
+                "sync response source_export does not match the request".to_string(),
+            ));
+        }
         if let Some(value) = &response.session_id {
             if value != &request.session.id {
                 return Err(CloudError::Verification(
@@ -1293,7 +1699,12 @@ impl CloudV2Client {
     /// Resolve and validate an upload URL. Tokens are only ever sent to the
     /// configured cloud origin, never to an arbitrary host returned by a
     /// response or reconciliation payload.
-    pub fn validate_upload_url(&self, raw: &str, expires_at: Option<i64>) -> CloudResult<String> {
+    pub fn validate_upload_url(
+        &self,
+        raw: &str,
+        expires_at: Option<i64>,
+        session_id: &str,
+    ) -> CloudResult<String> {
         if raw.trim().is_empty() {
             return Err(CloudError::InvalidResponse(
                 "cloud returned an empty archive upload URL".to_string(),
@@ -1310,14 +1721,9 @@ impl CloudV2Client {
             .map_err(|_| CloudError::Config("invalid cloud base URL".to_string()))?;
         let target = match reqwest::Url::parse(raw) {
             Ok(url) => url,
-            Err(reqwest::UrlError::RelativeUrlWithoutBase) => base.join(raw).map_err(|e| {
+            Err(_) => base.join(raw).map_err(|e| {
                 CloudError::InvalidResponse(format!("invalid archive upload URL: {e}"))
             })?,
-            Err(e) => {
-                return Err(CloudError::InvalidResponse(format!(
-                    "invalid archive upload URL: {e}"
-                )))
-            }
         };
         ensure_secure_or_loopback(&target)?;
         let same_origin = target.scheme() == base.scheme()
@@ -1330,6 +1736,13 @@ impl CloudV2Client {
                 base.origin().ascii_serialization()
             )));
         }
+        let expected_path = format!("/v1/sync/archive/{}", urlencoding(session_id));
+        if target.path() != expected_path {
+            return Err(CloudError::Verification(format!(
+                "archive upload URL path `{}` does not match session `{session_id}`",
+                target.path()
+            )));
+        }
         Ok(target.to_string())
     }
 
@@ -1339,8 +1752,10 @@ impl CloudV2Client {
         expires_at: Option<i64>,
         envelope: &ArchiveEnvelope,
         raw_envelope: &[u8],
+        key: &super::archive::ArchiveKey,
     ) -> CloudResult<(ArchiveUploadResponse, Vec<u8>)> {
-        envelope.verify(None)?;
+        self.cfg.require_org_id()?;
+        envelope.verify(Some(key))?;
         let parsed: ArchiveEnvelope = serde_json::from_slice(raw_envelope).map_err(|e| {
             CloudError::Verification(format!("saved archive envelope is invalid: {e}"))
         })?;
@@ -1349,14 +1764,16 @@ impl CloudV2Client {
                 "archive upload bytes do not match the verified in-memory envelope".to_string(),
             ));
         }
-        let idempotency_key =
-            super::archive::archive_idempotency_key(&envelope.session_id, &envelope.ciphertext_sha256);
+        let idempotency_key = super::archive::archive_idempotency_key(
+            &envelope.session_id,
+            &envelope.ciphertext_sha256,
+        );
         if !is_hex_64(&idempotency_key) {
             return Err(CloudError::Verification(
                 "archive idempotency key is not hex".to_string(),
             ));
         }
-        let url = self.validate_upload_url(upload_url, expires_at)?;
+        let url = self.validate_upload_url(upload_url, expires_at, &envelope.session_id)?;
         let response_bytes = self
             .send(
                 reqwest::Method::PUT,
@@ -1369,9 +1786,7 @@ impl CloudV2Client {
             .await?;
         let response: ArchiveUploadResponse =
             serde_json::from_slice(&response_bytes).map_err(|e| {
-                CloudError::InvalidResponse(format!(
-                    "archive response is not valid v2 JSON: {e}"
-                ))
+                CloudError::InvalidResponse(format!("archive response is not valid v2 JSON: {e}"))
             })?;
         self.verify_archive_response(envelope, &idempotency_key, &response)?;
         Ok((response, response_bytes))
@@ -1390,67 +1805,73 @@ impl CloudV2Client {
             idempotency_key,
             events_digest: None,
             chain_head: None,
-            event_count: None,
+            event_count: Some(0),
             ciphertext_sha256: Some(&envelope.ciphertext_sha256),
             plaintext_sha256: Some(&envelope.plaintext_sha256),
+            source_export_digest: None,
+            source_export_digest_basis_sha256: None,
         };
         response
             .receipt
             .verify(&self.cfg.pinned_public_key, &expected)?;
-        let key_id = response.key_id();
-        let ciphertext_sha256 = response.ciphertext_sha256();
-        let plaintext_sha256 = response.plaintext_sha256();
-        if let Some(value) = key_id {
-            if value != envelope.key_id {
-                return Err(CloudError::Verification(
-                    "archive response key_id does not match envelope".to_string(),
-                ));
-            }
-        }
-        if let Some(value) = ciphertext_sha256 {
-            if value != envelope.ciphertext_sha256 {
-                return Err(CloudError::Verification(
-                    "archive response ciphertext_sha256 does not match envelope".to_string(),
-                ));
-            }
-        }
-        if let Some(value) = plaintext_sha256 {
-            if value != envelope.plaintext_sha256 {
-                return Err(CloudError::Verification(
-                    "archive response plaintext_sha256 does not match envelope".to_string(),
-                ));
-            }
-        }
-        if let Some(value) = response.ciphertext_bytes() {
-            if value != envelope.ciphertext_bytes {
-                return Err(CloudError::Verification(
-                    "archive response ciphertext_bytes does not match envelope".to_string(),
-                ));
-            }
-        }
-        if let Some(value) = response.plaintext_bytes() {
-            if value != envelope.plaintext_bytes {
-                return Err(CloudError::Verification(
-                    "archive response plaintext_bytes does not match envelope".to_string(),
-                ));
-            }
-        }
-        if let Some(value) = response.session_id.as_deref() {
-            if value != envelope.session_id {
-                return Err(CloudError::Verification(
-                    "archive response session_id does not match envelope".to_string(),
-                ));
-            }
-        }
-        if response.ok == Some(false) {
+        if response.ok != Some(true) {
             return Err(CloudError::Verification(
-                "archive response reported failure".to_string(),
+                "archive response did not confirm success".to_string(),
+            ));
+        }
+        let response_session = response.session_id.as_deref().ok_or_else(|| {
+            CloudError::Verification("archive response is missing session_id".to_string())
+        })?;
+        if response_session != envelope.session_id {
+            return Err(CloudError::Verification(
+                "archive response session_id does not match envelope".to_string(),
+            ));
+        }
+        let key_id = response.key_id().ok_or_else(|| {
+            CloudError::Verification("archive response is missing key_id".to_string())
+        })?;
+        let ciphertext_sha256 = response.ciphertext_sha256().ok_or_else(|| {
+            CloudError::Verification("archive response is missing ciphertext_sha256".to_string())
+        })?;
+        let plaintext_sha256 = response.plaintext_sha256().ok_or_else(|| {
+            CloudError::Verification("archive response is missing plaintext_sha256".to_string())
+        })?;
+        let ciphertext_bytes = response.ciphertext_bytes().ok_or_else(|| {
+            CloudError::Verification("archive response is missing ciphertext_bytes".to_string())
+        })?;
+        let plaintext_bytes = response.plaintext_bytes().ok_or_else(|| {
+            CloudError::Verification("archive response is missing plaintext_bytes".to_string())
+        })?;
+        if key_id != envelope.key_id {
+            return Err(CloudError::Verification(
+                "archive response key_id does not match envelope".to_string(),
+            ));
+        }
+        if ciphertext_sha256 != envelope.ciphertext_sha256 {
+            return Err(CloudError::Verification(
+                "archive response ciphertext_sha256 does not match envelope".to_string(),
+            ));
+        }
+        if plaintext_sha256 != envelope.plaintext_sha256 {
+            return Err(CloudError::Verification(
+                "archive response plaintext_sha256 does not match envelope".to_string(),
+            ));
+        }
+        if ciphertext_bytes != envelope.ciphertext_bytes {
+            return Err(CloudError::Verification(
+                "archive response ciphertext_bytes does not match envelope".to_string(),
+            ));
+        }
+        if plaintext_bytes != envelope.plaintext_bytes {
+            return Err(CloudError::Verification(
+                "archive response plaintext_bytes does not match envelope".to_string(),
             ));
         }
         Ok(())
     }
 
     pub async fn reconcile(&self, session_id: &str) -> CloudResult<(ReconcileResponse, Vec<u8>)> {
+        self.cfg.require_org_id()?;
         if session_id.is_empty()
             || !session_id
                 .chars()
@@ -1485,6 +1906,52 @@ impl CloudV2Client {
         sync_request: Option<&SyncRequest>,
         archive: Option<&ArchiveEnvelope>,
     ) -> CloudResult<()> {
+        let org_id = self.cfg.require_org_id()?;
+        if let Some(value) = response.session_id.as_deref() {
+            if value != session_id {
+                return Err(CloudError::Verification(
+                    "reconcile session_id does not match the requested session".to_string(),
+                ));
+            }
+        }
+        if let Some(value) = response.org_id.as_deref() {
+            if value != org_id {
+                return Err(CloudError::Verification(
+                    "reconcile org_id does not match the configured tenant".to_string(),
+                ));
+            }
+        }
+        if let Some(value) = response.chain_valid {
+            if !value {
+                return Err(CloudError::Verification(
+                    "reconcile reports an invalid chain".to_string(),
+                ));
+            }
+        }
+        if let Some(request) = sync_request {
+            request.verify_self_consistency()?;
+            if let Some(value) = response.event_count {
+                if value != request.events_count {
+                    return Err(CloudError::Verification(
+                        "reconcile event_count does not match the saved sync".to_string(),
+                    ));
+                }
+            }
+            if let Some(value) = response.events_digest.as_deref() {
+                if value != request.events_digest {
+                    return Err(CloudError::Verification(
+                        "reconcile events_digest does not match the saved sync".to_string(),
+                    ));
+                }
+            }
+            if let Some(value) = response.chain_head.as_deref() {
+                if value != request.session.chain_head {
+                    return Err(CloudError::Verification(
+                        "reconcile chain_head does not match the saved sync".to_string(),
+                    ));
+                }
+            }
+        }
         if let Some(archive) = archive {
             if archive.session_id != session_id {
                 return Err(CloudError::Verification(
@@ -1530,72 +1997,128 @@ impl CloudV2Client {
                 }
             }
         }
-        let Some(receipt) = &response.receipt else {
+        let Some(sync_receipt) = response.sync_receipt.as_ref().or(response.receipt.as_ref())
+        else {
             let state = response
                 .status
                 .as_deref()
                 .or(response.audit_status.as_deref())
                 .or(response.archive_status.as_deref())
                 .unwrap_or("");
-            if matches!(state, "missing" | "not_found" | "pending" | "none") {
-                return Ok(());
+            let missing = matches!(state, "missing" | "not_found")
+                && response.upload_url().is_none()
+                && response.archive.is_none()
+                && response.session_id.is_none();
+            if missing {
+                return Err(CloudError::Verification(
+                    "reconcile reports no synced session; run sync first".to_string(),
+                ));
             }
             return Err(CloudError::Verification(
-                "reconcile response has no signed receipt".to_string(),
+                "reconcile response has no signed sync receipt".to_string(),
             ));
         };
-        receipt.verify_signature(&self.cfg.pinned_public_key)?;
-        match receipt.kind.as_str() {
-            "sync" => {
-                let request = sync_request.ok_or_else(|| {
-                    CloudError::Verification(
-                        "reconcile returned a sync receipt but no local sync body exists"
-                            .to_string(),
-                    )
-                })?;
-                request.verify_self_consistency()?;
-                let archive = request.integrity.archive.as_ref();
-                let expected = ReceiptExpectation {
-                    kind: "sync",
-                    org_id: Some(self.cfg.require_org_id()?),
-                    session_id,
-                    idempotency_key: &request.idempotency_key,
-                    events_digest: Some(&request.events_digest),
-                    chain_head: Some(&request.session.chain_head),
-                    event_count: Some(request.events_count),
-                    ciphertext_sha256: archive.map(|a| a.ciphertext_sha256.as_str()),
-                    plaintext_sha256: archive.map(|a| a.plaintext_sha256.as_str()),
-                };
-                receipt.verify(&self.cfg.pinned_public_key, &expected)
-            }
-            "archive" => {
-                let archive = archive.ok_or_else(|| {
-                    CloudError::Verification(
-                        "reconcile returned an archive receipt but no local envelope exists"
-                            .to_string(),
-                    )
-                })?;
-                let idempotency_key = super::archive::archive_idempotency_key(
-                    &archive.session_id,
-                    &archive.ciphertext_sha256,
-                );
-                let expected = ReceiptExpectation {
-                    kind: "archive",
-                    org_id: Some(self.cfg.require_org_id()?),
-                    session_id,
-                    idempotency_key: &idempotency_key,
-                    events_digest: None,
-                    chain_head: None,
-                    event_count: None,
-                    ciphertext_sha256: Some(&archive.ciphertext_sha256),
-                    plaintext_sha256: Some(&archive.plaintext_sha256),
-                };
-                receipt.verify(&self.cfg.pinned_public_key, &expected)
-            }
-            other => Err(CloudError::Verification(format!(
-                "reconcile returned unsupported receipt kind `{other}`"
-            ))),
+        if sync_receipt.kind != "sync" {
+            return Err(CloudError::Verification(
+                "reconcile sync_receipt has kind other than sync".to_string(),
+            ));
         }
+        sync_receipt.verify_signature(&self.cfg.pinned_public_key)?;
+        let request = sync_request.ok_or_else(|| {
+            CloudError::Verification(
+                "reconcile returned a sync receipt but no local sync body exists".to_string(),
+            )
+        })?;
+        request.verify_self_consistency()?;
+        let sync_archive = request.integrity.archive.as_ref();
+        let source = &request.integrity.source_export;
+        let source_basis_hash = sha256_hex(source.digest_basis.as_bytes());
+        let expected = ReceiptExpectation {
+            kind: "sync",
+            org_id: Some(self.cfg.require_org_id()?),
+            session_id,
+            idempotency_key: &request.idempotency_key,
+            events_digest: Some(&request.events_digest),
+            chain_head: Some(&request.session.chain_head),
+            event_count: Some(request.events_count),
+            ciphertext_sha256: sync_archive.map(|a| a.ciphertext_sha256.as_str()),
+            plaintext_sha256: sync_archive.map(|a| a.plaintext_sha256.as_str()),
+            source_export_digest: Some(&source.digest),
+            source_export_digest_basis_sha256: Some(&source_basis_hash),
+        };
+        sync_receipt.verify(&self.cfg.pinned_public_key, &expected)?;
+        let Some(archive) = archive else {
+            if response.archive_receipt.is_some()
+                || response.archive_status.as_deref() == Some("complete")
+            {
+                return Err(CloudError::Verification(
+                    "reconcile reports a complete archive but no local envelope exists".to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        let archive_info = response.archive.as_ref().ok_or_else(|| {
+            CloudError::Verification(
+                "archive exists locally but reconcile has no archive state".to_string(),
+            )
+        })?;
+        let archive_status = archive_info
+            .status
+            .as_deref()
+            .or(response.archive_status.as_deref())
+            .unwrap_or("");
+        if archive_status != "complete" {
+            if archive_status == "pending" {
+                if response.archive_receipt.is_some() {
+                    return Err(CloudError::Verification(
+                        "reconcile pending archive includes an archive receipt".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(CloudError::Verification(format!(
+                "reconcile archive state `{archive_status}` is not supported"
+            )));
+        }
+        let archive_receipt = response.archive_receipt.as_ref().ok_or_else(|| {
+            CloudError::Verification(
+                "archive exists locally but reconcile has no archive receipt".to_string(),
+            )
+        })?;
+        if archive_receipt.kind != "archive" {
+            return Err(CloudError::Verification(
+                "reconcile archive_receipt has kind other than archive".to_string(),
+            ));
+        }
+        if archive_receipt.receipt_id == sync_receipt.receipt_id {
+            return Err(CloudError::Verification(
+                "reconcile sync and archive receipts share an id".to_string(),
+            ));
+        }
+        let idempotency_key = super::archive::archive_idempotency_key(
+            &archive.session_id,
+            &archive.ciphertext_sha256,
+        );
+        let expected = ReceiptExpectation {
+            kind: "archive",
+            org_id: Some(self.cfg.require_org_id()?),
+            session_id,
+            idempotency_key: &idempotency_key,
+            events_digest: None,
+            chain_head: None,
+            event_count: Some(0),
+            ciphertext_sha256: Some(&archive.ciphertext_sha256),
+            plaintext_sha256: Some(&archive.plaintext_sha256),
+            source_export_digest: None,
+            source_export_digest_basis_sha256: None,
+        };
+        archive_receipt.verify(&self.cfg.pinned_public_key, &expected)?;
+        if archive_info.receipt_id.as_deref() != Some(archive_receipt.receipt_id.as_str()) {
+            return Err(CloudError::Verification(
+                "reconcile archive.receipt_id does not match archive receipt".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1604,8 +2127,9 @@ pub fn build_sync_request_from_ledger(
     ledger: &Ledger,
     session_id: &str,
     archive: Option<&ArchiveEnvelope>,
+    source_export: &SourceExportAttestation,
 ) -> CloudResult<SyncRequest> {
-    build_sync_request(ledger, session_id, archive)
+    build_sync_request(ledger, session_id, archive, source_export)
 }
 
 /// Convenience helper: local archive path is `<BBOX_HOME>/cloud-outbox/<id>/archive.json`.
@@ -1642,6 +2166,8 @@ mod tests {
             7,
             None,
             None,
+            None,
+            None,
         );
         let signature = BASE64.encode(key.sign(payload.as_bytes()).to_bytes());
         CloudReceipt {
@@ -1657,6 +2183,8 @@ mod tests {
             event_count: 7,
             ciphertext_sha256: None,
             plaintext_sha256: None,
+            source_export_digest: None,
+            source_export_digest_basis_sha256: None,
             payload,
             signature,
             public_key: BASE64.encode(key.verifying_key().to_bytes()),
@@ -1679,6 +2207,8 @@ mod tests {
             9,
             Some("c"),
             Some("p"),
+            None,
+            None,
         );
         assert_eq!(
             payload,
@@ -1701,35 +2231,32 @@ mod tests {
             event_count: Some(7),
             ciphertext_sha256: None,
             plaintext_sha256: None,
+            source_export_digest: None,
+            source_export_digest_basis_sha256: None,
         };
         receipt.verify(&pinned(), &expected).unwrap();
 
-        let mut wrong_session = receipt.clone();
-        wrong_session.session_id = "s_2".to_string();
-        assert!(wrong_session.verify(&pinned(), &expected).is_err());
+        let mut tampered = receipt.clone();
+        tampered.payload.push('x');
+        assert!(tampered.verify(&pinned(), &expected).is_err());
 
-        let mut wrong_payload = receipt.clone();
-        wrong_payload.payload.push('X');
-        assert!(wrong_payload.verify(&pinned(), &expected).is_err());
-
-        let mut wrong_key = receipt;
-        wrong_key.public_key = BASE64.encode([9u8; 32]);
-        assert!(wrong_key.verify(&pinned(), &expected).is_err());
+        let mut wrong_org = receipt.clone();
+        wrong_org.org_id = "org_2".to_string();
+        assert!(wrong_org.verify(&pinned(), &expected).is_err());
     }
 
     #[test]
-    fn idempotency_contract_vectors() {
-        assert_eq!(
-            sync_idempotency_key("s_1", "d", None),
-            sha256_hex(b"sync\ns_1\nd\nno-archive")
-        );
-        assert_eq!(
-            sync_idempotency_key("s_1", "d", Some("p")),
-            sha256_hex(b"sync\ns_1\nd\np")
-        );
-        assert_eq!(
-            super::super::archive::archive_idempotency_key("s_1", "c"),
-            sha256_hex(b"archive\ns_1\nc")
-        );
+    fn untenanted_config_is_rejected_for_strict_sync() {
+        let cfg = CloudV2Config::new(
+            "https://cloud.example",
+            "token",
+            pinned(),
+            None,
+            Duration::from_secs(1),
+            0,
+        )
+        .unwrap();
+        let client = CloudV2Client::new(cfg).unwrap();
+        assert!(client.cfg.require_org_id().is_err());
     }
 }

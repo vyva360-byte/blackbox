@@ -17,11 +17,15 @@ use bbox_core::{now_ms, sha256_hex, Ledger, NewEvent};
 use bbox_proxy::cloud::archive::{
     archive_idempotency_key, build_archive_plaintext, encrypt_archive_with_nonce,
 };
+use bbox_proxy::cloud::v2::{
+    build_sync_request, events_digest, policy_signing_payload, receipt_payload,
+    sync_idempotency_key, SourceExportAttestation, POLICY_SCHEMA, SOURCE_EXPORT_SCHEMA,
+    SYNC_SCHEMA,
+};
 use bbox_proxy::cloud::{
     ArchiveEnvelope, ArchiveKey, CloudReceipt, CloudV2Client, CloudV2Config, PinnedPublicKey,
     PolicyEnvelope, SyncRequest, SyncSession, SyncSummary,
 };
-use bbox_proxy::cloud::v2::{events_digest, receipt_payload, sync_idempotency_key};
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
@@ -42,6 +46,9 @@ struct Control {
     bad_signature: bool,
     slow_sync: bool,
     bad_policy_signature: bool,
+    wrong_sync_response_source_export: bool,
+    wrong_reconcile_sync_kind: bool,
+    reconcile_pending: bool,
 }
 
 #[derive(Clone)]
@@ -81,10 +88,8 @@ impl Mock {
     }
 
     fn pinned(&self) -> PinnedPublicKey {
-        PinnedPublicKey::from_base64(
-            &BASE64.encode(self.signing_key.verifying_key().to_bytes()),
-        )
-        .unwrap()
+        PinnedPublicKey::from_base64(&BASE64.encode(self.signing_key.verifying_key().to_bytes()))
+            .unwrap()
     }
 }
 
@@ -124,7 +129,7 @@ fn check_auth(headers: &HeaderMap, body: &[u8], archive: bool) -> bool {
         message.extend_from_slice(body);
         hmac_hex(TOKEN, &message)
     };
-    signature == expected
+    signature == format!("sha256={expected}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,11 +143,18 @@ fn receipt(
     event_count: i64,
     ciphertext_sha256: Option<&str>,
     plaintext_sha256: Option<&str>,
+    source_export_digest: Option<&str>,
+    source_export_digest_basis_sha256: Option<&str>,
 ) -> CloudReceipt {
     let key_id = sha256_hex(&key.verifying_key().to_bytes());
     let created_at_ms = now_ms();
+    let receipt_id = if kind == "sync" {
+        "rcpt_sync_test"
+    } else {
+        "rcpt_archive_test"
+    };
     let payload = receipt_payload(
-        "rcpt_test",
+        receipt_id,
         kind,
         ORG,
         session_id,
@@ -154,9 +166,11 @@ fn receipt(
         event_count,
         ciphertext_sha256,
         plaintext_sha256,
+        source_export_digest,
+        source_export_digest_basis_sha256,
     );
     CloudReceipt {
-        receipt_id: "rcpt_test".to_string(),
+        receipt_id: receipt_id.to_string(),
         kind: kind.to_string(),
         org_id: ORG.to_string(),
         session_id: session_id.to_string(),
@@ -168,10 +182,35 @@ fn receipt(
         event_count,
         ciphertext_sha256: ciphertext_sha256.map(str::to_string),
         plaintext_sha256: plaintext_sha256.map(str::to_string),
+        source_export_digest: source_export_digest.map(str::to_string),
+        source_export_digest_basis_sha256: source_export_digest_basis_sha256.map(str::to_string),
         payload,
         signature: BASE64.encode(key.sign(payload.as_bytes()).to_bytes()),
         public_key: BASE64.encode(key.verifying_key().to_bytes()),
         algorithm: "ed25519".to_string(),
+    }
+}
+
+fn source_export_for(ledger: &Ledger, session_id: &str) -> SourceExportAttestation {
+    let stats = ledger.session_stats(session_id).unwrap();
+    let events = ledger.list_events(session_id, None).unwrap();
+    let body = json!({
+        "schema": SOURCE_EXPORT_SCHEMA,
+        "generated_at_ms": 1_700_000_000_000i64,
+        "session": stats.session,
+        "events_count": stats.events_count,
+        "llm_calls": stats.llm_calls,
+        "tool_calls": stats.tool_calls,
+        "redacted_count": stats.redacted_count,
+        "chain": stats.chain,
+    });
+    let digest_basis = serde_json::to_string(&body).unwrap();
+    let digest = sha256_hex(digest_basis.as_bytes());
+    SourceExportAttestation {
+        schema: SOURCE_EXPORT_SCHEMA.to_string(),
+        digest,
+        digest_basis,
+        events_digest: events_digest(&events),
     }
 }
 
@@ -186,10 +225,14 @@ fn error_response(status: StatusCode) -> Response {
 async fn policy(State(mock): State<Mock>) -> Response {
     let yaml = "profile: balanced\nrules: []\n".to_string();
     let sha256 = sha256_hex(yaml.as_bytes());
+    let key_id = sha256_hex(&mock.signing_key.verifying_key().to_bytes());
+    let created_at = 1_700_000_000u64;
+    let payload =
+        policy_signing_payload(POLICY_SCHEMA, ORG, 3, created_at, &key_id, &sha256, &yaml);
     let signature = if mock.control().bad_policy_signature {
         BASE64.encode([0u8; 64])
     } else {
-        BASE64.encode(mock.signing_key.sign(yaml.as_bytes()).to_bytes())
+        BASE64.encode(mock.signing_key.sign(payload.as_bytes()).to_bytes())
     };
     Json(json!({
         "org_id": ORG,
@@ -199,7 +242,9 @@ async fn policy(State(mock): State<Mock>) -> Response {
         "signature": signature,
         "public_key": BASE64.encode(mock.signing_key.verifying_key().to_bytes()),
         "algorithm": "ed25519",
-        "created_at": 1_700_000_000u64,
+        "created_at": created_at,
+        "schema": POLICY_SCHEMA,
+        "key_id": key_id,
     }))
     .into_response()
 }
@@ -256,6 +301,14 @@ async fn sync(State(mock): State<Mock>, headers: HeaderMap, body: Bytes) -> Resp
     } else {
         Some(events_digest.to_string())
     };
+    let source_export_value = value["integrity"]["source_export"].clone();
+    let source_export: SourceExportAttestation =
+        serde_json::from_value(source_export_value.clone()).unwrap();
+    let source_export_basis_sha256 = sha256_hex(source_export.digest_basis.as_bytes());
+    let mut response_source_export = source_export_value;
+    if control.wrong_sync_response_source_export {
+        response_source_export["digest"] = json!("0".repeat(64));
+    }
     let mut receipt = receipt(
         signing_key,
         "sync",
@@ -266,12 +319,15 @@ async fn sync(State(mock): State<Mock>, headers: HeaderMap, body: Bytes) -> Resp
         event_count,
         ciphertext_sha256,
         plaintext_sha256,
+        Some(&source_export.digest),
+        Some(&source_export_basis_sha256),
     );
     if control.bad_signature {
         receipt.signature = BASE64.encode([0u8; 64]);
     }
     Json(json!({
         "receipt": receipt,
+        "source_export": response_source_export,
         "archive_upload_url": "/v1/sync/archive/s_1",
         "expires_at": now_ms() + 60_000,
     }))
@@ -311,19 +367,24 @@ async fn archive(State(mock): State<Mock>, headers: HeaderMap, body: Bytes) -> R
         0,
         Some(ciphertext_sha256),
         Some(plaintext_sha256),
+        None,
+        None,
     );
     Json(json!({
         "receipt": receipt,
-        "archive": {
-            "schema": "blackbox.archive.v1",
-            "algorithm": "AES-256-GCM",
-            "key_id": key_id,
-            "ciphertext_sha256": ciphertext_sha256,
-            "ciphertext_bytes": ciphertext_bytes,
-            "plaintext_sha256": plaintext_sha256,
-            "plaintext_bytes": plaintext_bytes,
-            "retention": {"years": 7}
-        }
+        "ok": true,
+        "session_id": session_id,
+        "key": format!("orgs/org_1/sessions/{session_id}/{ciphertext_sha256}.bin"),
+        "key_id": key_id,
+        "size": ciphertext_bytes,
+        "ciphertext_bytes": ciphertext_bytes,
+        "plaintext_bytes": plaintext_bytes,
+        "ciphertext_sha256": ciphertext_sha256,
+        "plaintext_sha256": plaintext_sha256,
+        "etag": "mock-etag",
+        "retention_until": "2033-01-01T00:00:00.000Z",
+        "retention_years": 7,
+        "retention": {"years": 7, "mode": "WORM"}
     }))
     .into_response()
 }
@@ -334,17 +395,20 @@ async fn reconcile(State(mock): State<Mock>, headers: HeaderMap) -> Response {
     }
     let body = mock.sync_bodies.lock().unwrap().last().cloned();
     let Some(body) = body else {
-        return Json(json!({
-            "status": "missing",
-            "audit_status": "missing",
-            "archive_status": "missing"
-        }))
-        .into_response();
+        return error_response(StatusCode::NOT_FOUND);
     };
     let idempotency_key = body["idempotency_key"].as_str().unwrap_or("");
-    let receipt = receipt(
+    let control = mock.control();
+    let source_export: SourceExportAttestation =
+        serde_json::from_value(body["integrity"]["source_export"].clone()).unwrap();
+    let source_export_basis_sha256 = sha256_hex(source_export.digest_basis.as_bytes());
+    let sync_receipt = receipt(
         &mock.signing_key,
-        "sync",
+        if control.wrong_reconcile_sync_kind {
+            "archive"
+        } else {
+            "sync"
+        },
         body["session"]["id"].as_str().unwrap_or(""),
         idempotency_key,
         body["events_digest"].as_str(),
@@ -352,14 +416,58 @@ async fn reconcile(State(mock): State<Mock>, headers: HeaderMap) -> Response {
         body["events_count"].as_i64().unwrap_or(-1),
         body["integrity"]["archive"]["ciphertext_sha256"].as_str(),
         body["integrity"]["archive"]["plaintext_sha256"].as_str(),
+        Some(&source_export.digest),
+        Some(&source_export_basis_sha256),
     );
+    let archive_receipt = body["integrity"]["archive"]
+        .as_object()
+        .and_then(|archive| {
+            if control.reconcile_pending {
+                return None;
+            }
+            let ciphertext_sha256 = archive
+                .get("ciphertext_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let archive_idem = archive_idempotency_key(
+                body["session"]["id"].as_str().unwrap_or(""),
+                ciphertext_sha256,
+            );
+            Some(receipt(
+                &mock.signing_key,
+                "archive",
+                body["session"]["id"].as_str().unwrap_or(""),
+                &archive_idem,
+                None,
+                None,
+                0,
+                Some(ciphertext_sha256),
+                archive.get("plaintext_sha256").and_then(Value::as_str),
+                None,
+                None,
+            ))
+        });
+    let archive_status = if control.reconcile_pending {
+        "pending"
+    } else {
+        "complete"
+    };
     Json(json!({
-        "status": "ready",
-        "audit_status": "ready",
-        "archive_status": "ready",
-        "receipt": receipt,
+        "status": archive_status,
+        "audit_status": "verified",
+        "archive_status": archive_status,
+        "session_id": body["session"]["id"].as_str().unwrap_or(""),
+        "org_id": ORG,
+        "chain_valid": true,
+        "event_count": body["events_count"],
+        "events_digest": body["events_digest"],
+        "chain_head": body["session"]["chain_head"],
+        "receipt": sync_receipt.clone(),
+        "sync_receipt": sync_receipt,
+        "archive_receipt": archive_receipt,
         "archive": {
-            "status": "ready",
+            "status": archive_status,
+            "receipt_id": archive_receipt.as_ref().map(|r| r.receipt_id.clone()),
             "key_id": body["integrity"]["archive"]["key_id"],
             "ciphertext_sha256": body["integrity"]["archive"]["ciphertext_sha256"],
             "ciphertext_bytes": body["integrity"]["archive"]["ciphertext_bytes"],
@@ -442,9 +550,11 @@ fn archive_for(ledger: &Ledger, session_id: &str) -> (ArchiveEnvelope, Vec<u8>) 
         cwd: stats.session.cwd.clone(),
         started_at: stats.session.started_at,
         ended_at: stats.session.ended_at,
+        status: stats.session.status.clone(),
         total_tokens_in: stats.session.total_tokens_in,
         total_tokens_out: stats.session.total_tokens_out,
         total_cost_usd: stats.session.total_cost_usd,
+        policy_hash: stats.session.policy_hash.clone(),
         redacted_count: stats.redacted_count,
         chain_valid: stats.chain.valid,
         chain_head: stats.chain.head_hash.clone(),
@@ -460,16 +570,49 @@ fn archive_for(ledger: &Ledger, session_id: &str) -> (ArchiveEnvelope, Vec<u8>) 
     };
     let digest = events_digest(&events);
     let plaintext = build_archive_plaintext(&session, &summary, &events, &digest).unwrap();
-    let envelope = encrypt_archive_with_nonce(
-        &plaintext,
-        session_id,
-        &key,
-        [8u8; 12],
-        1_700_000_000_000,
-    )
-    .unwrap();
+    let envelope =
+        encrypt_archive_with_nonce(&plaintext, session_id, &key, [8u8; 12], 1_700_000_000_000)
+            .unwrap();
     let raw = serde_json::to_vec(&envelope).unwrap();
     (envelope, raw)
+}
+
+fn sync_request(
+    ledger: &Ledger,
+    session_id: &str,
+    archive: Option<&ArchiveEnvelope>,
+) -> SyncRequest {
+    let source_export = source_export_for(ledger, session_id);
+    build_sync_request(ledger, session_id, archive, &source_export).unwrap()
+}
+
+#[test]
+fn sync_accepts_global_event_sequence_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(dir.path()).unwrap();
+    ledger
+        .create_session("s_first", "mock", "/tmp/workspace", "policyhash", Some(1))
+        .unwrap();
+    ledger
+        .append_event(
+            NewEvent::new("s_first", "tool_call")
+                .payload(json!({"n": 1}))
+                .ts_ms(2),
+        )
+        .unwrap();
+    ledger
+        .create_session("s_second", "mock", "/tmp/workspace", "policyhash", Some(1))
+        .unwrap();
+    ledger
+        .append_event(
+            NewEvent::new("s_second", "llm_call")
+                .payload(json!({"n": 2}))
+                .ts_ms(3),
+        )
+        .unwrap();
+    let request = sync_request(&ledger, "s_second", None);
+    assert_eq!(request.events[0].seq, 2);
+    request.verify_self_consistency().unwrap();
 }
 
 #[tokio::test]
@@ -479,7 +622,10 @@ async fn policy_fetch_verifies_signature_and_sha256() {
     let policy = client.fetch_policy().await.unwrap();
     assert_eq!(policy.envelope.org_id, ORG);
     assert_eq!(policy.envelope.version, 3);
-    assert_eq!(policy.payload_sha256, sha256_hex(policy.envelope.yaml.as_bytes()));
+    assert_eq!(
+        policy.payload_sha256,
+        sha256_hex(policy.envelope.yaml.as_bytes())
+    );
     assert_eq!(policy.key_id, mock.pinned().key_id);
 
     mock.set_control(Control {
@@ -493,16 +639,21 @@ async fn policy_fetch_verifies_signature_and_sha256() {
 async fn policy_response_shape_is_exact() {
     let (_base_url, mock) = start_mock().await;
     let yaml = "profile: balanced\n".to_string();
-    let signature = BASE64.encode(mock.signing_key.sign(yaml.as_bytes()).to_bytes());
+    let sha256 = sha256_hex(yaml.as_bytes());
+    let key_id = sha256_hex(&mock.signing_key.verifying_key().to_bytes());
+    let payload = policy_signing_payload(POLICY_SCHEMA, ORG, 1, 1, &key_id, &sha256, &yaml);
+    let signature = BASE64.encode(mock.signing_key.sign(payload.as_bytes()).to_bytes());
     let value = json!({
         "org_id": ORG,
         "version": 1,
         "yaml": yaml,
-        "sha256": sha256_hex(yaml.as_bytes()),
+        "sha256": sha256,
         "signature": signature,
         "public_key": BASE64.encode(mock.signing_key.verifying_key().to_bytes()),
         "algorithm": "ed25519",
         "created_at": 1u64,
+        "schema": POLICY_SCHEMA,
+        "key_id": key_id,
     });
     let parsed: PolicyEnvelope = serde_json::from_value(value).unwrap();
     assert!(parsed.verify(&mock.pinned()).is_ok());
@@ -511,8 +662,8 @@ async fn policy_response_shape_is_exact() {
 #[tokio::test]
 async fn sync_body_headers_and_receipt_are_verified() {
     let (_dir, ledger, session_id) = ledger_with_events();
-    let request = bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, None).unwrap();
-    assert_eq!(request.integrity.schema, "blackbox.sync.v2");
+    let request = sync_request(&ledger, &session_id, None);
+    assert_eq!(request.integrity.schema, SYNC_SCHEMA);
     assert_eq!(request.events_count, 2);
     assert_eq!(request.events.len(), 2);
     assert!(request.summary.events_count == 2);
@@ -521,6 +672,8 @@ async fn sync_body_headers_and_receipt_are_verified() {
         request.idempotency_key,
         sync_idempotency_key(&session_id, &request.events_digest, None)
     );
+    let source_basis_sha256 = sha256_hex(request.integrity.source_export.digest_basis.as_bytes());
+    assert_eq!(request.integrity.source_export.digest, source_basis_sha256);
 
     let (base_url, mock) = start_mock().await;
     let client = client(&base_url, &mock, 1_000, 0);
@@ -528,13 +681,28 @@ async fn sync_body_headers_and_receipt_are_verified() {
     assert_eq!(response.receipt.kind, "sync");
     assert_eq!(response.receipt.session_id, session_id);
     assert_eq!(response.receipt.idempotency_key, request.idempotency_key);
+    assert_eq!(
+        response.receipt.source_export_digest.as_deref(),
+        Some(request.integrity.source_export.digest.as_str())
+    );
+    assert_eq!(
+        response
+            .receipt
+            .source_export_digest_basis_sha256
+            .as_deref(),
+        Some(sha256_hex(request.integrity.source_export.digest_basis.as_bytes()).as_str())
+    );
+    assert_eq!(response.source_export, request.integrity.source_export);
     assert_eq!(mock.sync_calls.load(Ordering::SeqCst), 1);
 
     let bodies = mock.sync_bodies.lock().unwrap();
     let body = &bodies[0];
     assert_eq!(body["events_count"], 2);
     assert_eq!(body["integrity"]["schema"], "blackbox.sync.v2");
-    assert_eq!(body["events"][0]["payload_json"], "{\"command\":\"echo [REDACTED:SECRET:abc]\"}");
+    assert_eq!(
+        body["events"][0]["payload_json"],
+        "{\"command\":\"echo [REDACTED:SECRET:abc]\"}"
+    );
     drop(bodies);
     let headers = mock.sync_headers.lock().unwrap();
     assert_eq!(
@@ -548,7 +716,7 @@ async fn sync_body_headers_and_receipt_are_verified() {
 #[tokio::test]
 async fn sync_fails_closed_on_wrong_session_receipt_hash_and_key() {
     let (_dir, ledger, session_id) = ledger_with_events();
-    let request = bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, None).unwrap();
+    let request = sync_request(&ledger, &session_id, None);
     let (base_url, mock) = start_mock().await;
     let client = client(&base_url, &mock, 1_000, 0);
 
@@ -575,83 +743,52 @@ async fn sync_fails_closed_on_wrong_session_receipt_hash_and_key() {
         ..Control::default()
     });
     assert!(client.sync(&request).await.is_err());
+
+    mock.set_control(Control {
+        wrong_sync_response_source_export: true,
+        ..Control::default()
+    });
+    assert!(client.sync(&request).await.is_err());
+}
+
+#[test]
+fn source_export_attestation_must_be_self_consistent() {
+    let (_dir, ledger, session_id) = ledger_with_events();
+    let source = source_export_for(&ledger, &session_id);
+
+    let mut negative_generated_at = source.clone();
+    let mut basis: Value = serde_json::from_str(&negative_generated_at.digest_basis).unwrap();
+    basis["generated_at_ms"] = json!(-1);
+    negative_generated_at.digest_basis = serde_json::to_string(&basis).unwrap();
+    negative_generated_at.digest = sha256_hex(negative_generated_at.digest_basis.as_bytes());
+    assert!(build_sync_request(&ledger, &session_id, None, &negative_generated_at).is_err());
+
+    let mut request = sync_request(&ledger, &session_id, None);
+    request.integrity.source_export.digest = "0".repeat(64);
+    assert!(request.verify_self_consistency().is_err());
+
+    let mut request = sync_request(&ledger, &session_id, None);
+    request.integrity.source_export.events_digest = "0".repeat(64);
+    assert!(request.verify_self_consistency().is_err());
 }
 
 #[tokio::test]
-async fn archive_encryption_upload_and_tamper_detection() {
+async fn retries_reuse_idempotency_and_timeouts_are_bounded() {
     let (_dir, ledger, session_id) = ledger_with_events();
-    let (envelope, raw) = archive_for(&ledger, &session_id);
-    assert!(envelope.ciphertext_bytes as usize > envelope.plaintext_bytes as usize);
-    assert_eq!(
-        envelope.ciphertext_sha256,
-        sha256_hex(&BASE64.decode(&envelope.ciphertext).unwrap())
-    );
-
-    let request =
-        bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, Some(&envelope)).unwrap();
-    assert_eq!(request.integrity.archive.as_ref().unwrap().key_id, envelope.key_id);
+    let request = sync_request(&ledger, &session_id, None);
     let (base_url, mock) = start_mock().await;
-    let client = client(&base_url, &mock, 1_000, 0);
-    let (sync_response, _) = client.sync(&request).await.unwrap();
-    let upload_url = sync_response.archive_upload_url.as_deref().unwrap();
-    let (archive_response, _) = client
-        .upload_archive(upload_url, sync_response.expires_at, &envelope, &raw)
-        .await
-        .unwrap();
-    assert_eq!(archive_response.receipt.kind, "archive");
-    assert_eq!(mock.archive_calls.load(Ordering::SeqCst), 1);
-    let archive_body = &mock.archive_bodies.lock().unwrap()[0];
-    assert!(archive_body["ciphertext"].as_str().unwrap_or("").len() > 16);
-    assert!(archive_body["nonce"].as_str().unwrap_or("").len() >= 16);
-    assert_eq!(archive_body["session_id"], session_id);
-    let archive_headers = mock.archive_headers.lock().unwrap();
-    assert_eq!(
-        header(&archive_headers[0], "x-blackbox-ciphertext-sha256"),
-        envelope.ciphertext_sha256
-    );
-
-    let mut tampered = envelope.clone();
-    let mut ciphertext = BASE64.decode(&tampered.ciphertext).unwrap();
-    ciphertext[0] ^= 1;
-    tampered.ciphertext = BASE64.encode(ciphertext);
-    let tampered_raw = serde_json::to_vec(&tampered).unwrap();
-    assert!(client
-        .upload_archive(upload_url, sync_response.expires_at, &tampered, &tampered_raw)
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn wrong_tenant_and_reconcile_are_verified() {
-    let (_dir, ledger, session_id) = ledger_with_events();
-    let (envelope, _raw) = archive_for(&ledger, &session_id);
-    let request =
-        bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, Some(&envelope)).unwrap();
-    let (base_url, mock) = start_mock().await;
-
-    let wrong_tenant_cfg = CloudV2Config::new(
+    let untenanted_cfg = CloudV2Config::new(
         &base_url,
         TOKEN,
         mock.pinned(),
-        Some("org_other".to_string()),
+        None,
         Duration::from_secs(1),
         0,
     )
     .unwrap();
-    let wrong_tenant = CloudV2Client::new(wrong_tenant_cfg).unwrap();
-    assert!(wrong_tenant.sync(&request).await.is_err());
-
-    let client = client(&base_url, &mock, 1_000, 0);
-    client.sync(&request).await.unwrap();
-    let (reconcile, _) = client.reconcile(&session_id).await.unwrap();
-    client
-        .verify_reconcile(&session_id, &reconcile, Some(&request), Some(&envelope))
-        .unwrap();
-    assert!(reconcile.upload_url().is_some());
-}
-    let (_dir, ledger, session_id) = ledger_with_events();
-    let request = bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, None).unwrap();
-    let (base_url, mock) = start_mock().await;
+    let untenanted = CloudV2Client::new(untenanted_cfg).unwrap();
+    assert!(untenanted.sync(&request).await.is_err());
+    assert_eq!(mock.sync_calls.load(Ordering::SeqCst), 0);
 
     mock.set_control(Control {
         fail_sync_once: true,
@@ -674,31 +811,147 @@ async fn wrong_tenant_and_reconcile_are_verified() {
     let started = std::time::Instant::now();
     assert!(timeout_client.sync(&request).await.is_err());
     assert!(started.elapsed() < Duration::from_secs(2));
+}
 
-    let archive_bytes = b"archive bytes that must not be sent unverified";
-    let key = ArchiveKey::from_base64(&BASE64.encode([9u8; 32])).unwrap();
-    let mut envelope = encrypt_archive_with_nonce(
-        archive_bytes,
-        "s_key_test",
-        &key,
-        [2u8; 12],
+#[test]
+fn archive_receipt_payload_keeps_legacy_shape() {
+    let payload = receipt_payload(
+        "rcpt_archive_test",
+        "archive",
+        ORG,
+        "s_1",
+        "idempotency",
+        "key",
         1,
+        None,
+        None,
+        0,
+        Some("ciphertext"),
+        Some("plaintext"),
+        None,
+        None,
+    );
+    assert_eq!(
+        payload,
+        "blackbox.cloud.receipt.v1\nrcpt_archive_test\narchive\norg_1\ns_1\nidempotency\nkey\n1\n\n\n0\nciphertext\nplaintext"
+    );
+    assert_eq!(payload.lines().count(), 13);
+}
+
+#[tokio::test]
+async fn reconcile_rejects_sync_receipt_with_wrong_kind() {
+    let (_dir, ledger, session_id) = ledger_with_events();
+    let (envelope, _raw) = archive_for(&ledger, &session_id);
+    let request = sync_request(&ledger, &session_id, Some(&envelope));
+    let (base_url, mock) = start_mock().await;
+    let client = client(&base_url, &mock, 1_000, 0);
+    client.sync(&request).await.unwrap();
+
+    mock.set_control(Control {
+        wrong_reconcile_sync_kind: true,
+        ..Control::default()
+    });
+    let (reconcile, _) = client.reconcile(&session_id).await.unwrap();
+    assert!(client
+        .verify_reconcile(&session_id, &reconcile, Some(&request), Some(&envelope))
+        .is_err());
+
+    mock.set_control(Control {
+        reconcile_pending: true,
+        ..Control::default()
+    });
+    let (reconcile, _) = client.reconcile(&session_id).await.unwrap();
+    assert!(reconcile.archive_receipt.is_none());
+    assert_eq!(reconcile.archive_status.as_deref(), Some("pending"));
+    client
+        .verify_reconcile(&session_id, &reconcile, Some(&request), Some(&envelope))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn archive_encryption_upload_and_tamper_detection() {
+    let (_dir, ledger, session_id) = ledger_with_events();
+    let (envelope, raw) = archive_for(&ledger, &session_id);
+    assert!(envelope.ciphertext_bytes as usize > envelope.plaintext_bytes as usize);
+    assert_eq!(
+        envelope.ciphertext_sha256,
+        sha256_hex(&BASE64.decode(&envelope.ciphertext).unwrap())
+    );
+
+    let request = sync_request(&ledger, &session_id, Some(&envelope));
+    assert_eq!(
+        request.integrity.archive.as_ref().unwrap().key_id,
+        envelope.key_id
+    );
+    let (base_url, mock) = start_mock().await;
+    let client = client(&base_url, &mock, 1_000, 0);
+    let (sync_response, _) = client.sync(&request).await.unwrap();
+    let upload_url = sync_response.archive_upload_url.as_deref().unwrap();
+    let (archive_response, _) = client
+        .upload_archive(
+            upload_url,
+            sync_response.expires_at,
+            &envelope,
+            &raw,
+            &ArchiveKey::from_base64(&BASE64.encode([5u8; 32])).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_response.receipt.kind, "archive");
+    assert_eq!(mock.archive_calls.load(Ordering::SeqCst), 1);
+    let archive_body = &mock.archive_bodies.lock().unwrap()[0];
+    assert!(archive_body["ciphertext"].as_str().unwrap_or("").len() > 16);
+    assert!(archive_body["nonce"].as_str().unwrap_or("").len() >= 16);
+    assert_eq!(archive_body["session_id"], session_id);
+    let archive_headers = mock.archive_headers.lock().unwrap();
+    assert_eq!(
+        header(&archive_headers[0], "x-blackbox-ciphertext-sha256"),
+        envelope.ciphertext_sha256
+    );
+
+    let mut tampered = envelope.clone();
+    let mut ciphertext = BASE64.decode(&tampered.ciphertext).unwrap();
+    ciphertext[0] ^= 1;
+    tampered.ciphertext = BASE64.encode(ciphertext);
+    let tampered_raw = serde_json::to_vec(&tampered).unwrap();
+    assert!(client
+        .upload_archive(
+            upload_url,
+            sync_response.expires_at,
+            &tampered,
+            &tampered_raw,
+            &ArchiveKey::from_base64(&BASE64.encode([5u8; 32])).unwrap(),
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn wrong_tenant_and_reconcile_are_verified() {
+    let (_dir, ledger, session_id) = ledger_with_events();
+    let (envelope, _raw) = archive_for(&ledger, &session_id);
+    let request = sync_request(&ledger, &session_id, Some(&envelope));
+    let (base_url, mock) = start_mock().await;
+
+    let wrong_tenant_cfg = CloudV2Config::new(
+        &base_url,
+        TOKEN,
+        mock.pinned(),
+        Some("org_other".to_string()),
+        Duration::from_secs(1),
+        0,
     )
     .unwrap();
-    assert!(ArchiveKey::from_base64("").is_err());
-    assert!(ArchiveKey::from_base64(&BASE64.encode([1u8; 31])).is_err());
-    envelope.key_id = "ff".repeat(32);
-    let raw = serde_json::to_vec(&envelope).unwrap();
-    let (_dir, ledger, session_id) = ledger_with_events();
-    let request =
-        bbox_proxy::cloud::v2::build_sync_request(&ledger, &session_id, Some(&envelope)).unwrap_err();
-    let _ = request;
-    assert!(bbox_proxy::cloud::archive::archive_path(
-        std::path::Path::new("/tmp"),
-        ".."
-    )
-    .is_err());
-    let _ = raw;
+    let wrong_tenant = CloudV2Client::new(wrong_tenant_cfg).unwrap();
+    assert!(wrong_tenant.sync(&request).await.is_err());
+
+    let client = client(&base_url, &mock, 1_000, 0);
+    client.sync(&request).await.unwrap();
+    let (reconcile, _) = client.reconcile(&session_id).await.unwrap();
+    client
+        .verify_reconcile(&session_id, &reconcile, Some(&request), Some(&envelope))
+        .unwrap();
+    assert!(reconcile.upload_url().is_some());
 }
 
 #[test]

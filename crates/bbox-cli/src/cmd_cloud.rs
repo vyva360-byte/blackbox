@@ -39,8 +39,21 @@ fn load_saved_sync(home: &Path, session_id: &str) -> Result<Option<(SyncRequest,
     };
     let request: SyncRequest = serde_json::from_slice(&bytes)
         .with_context(|| format!("saved sync body {} is invalid", path.display()))?;
+    if request.session.id != session_id {
+        bail!(
+            "saved sync body belongs to session `{}`, not `{session_id}`",
+            request.session.id
+        );
+    }
     request.verify_self_consistency()?;
     Ok(Some((request, bytes)))
+}
+
+fn save_sync(home: &Path, request: &SyncRequest) -> Result<Vec<u8>> {
+    request.verify_self_consistency()?;
+    let bytes = serde_json::to_vec(request)?;
+    write_outbox_bytes(&sync_body_path(home, &request.session.id)?, &bytes)?;
+    Ok(bytes)
 }
 
 fn ensure_saved_sync_matches_ledger(
@@ -51,9 +64,35 @@ fn ensure_saved_sync_matches_ledger(
     let stats = ledger.session_stats(session_id)?;
     let events = ledger.list_events(session_id, None)?;
     let digest = bbox_proxy::cloud::v2::events_digest(&events);
+    let expected_session = bbox_proxy::cloud::SyncSession {
+        id: stats.session.id.clone(),
+        harness: stats.session.harness.clone(),
+        cwd: stats.session.cwd.clone(),
+        started_at: stats.session.started_at,
+        ended_at: stats.session.ended_at,
+        status: stats.session.status.clone(),
+        total_tokens_in: stats.session.total_tokens_in,
+        total_tokens_out: stats.session.total_tokens_out,
+        total_cost_usd: stats.session.total_cost_usd,
+        policy_hash: stats.session.policy_hash.clone(),
+        redacted_count: stats.redacted_count,
+        chain_valid: stats.chain.valid,
+        chain_head: stats.chain.head_hash.clone(),
+    };
+    let expected_summary = bbox_proxy::cloud::SyncSummary {
+        events_count: stats.events_count,
+        llm_calls: stats.llm_calls,
+        tool_calls: stats.tool_calls,
+        redacted_count: stats.redacted_count,
+        chain_valid: stats.chain.valid,
+        chain_head: stats.chain.head_hash.clone(),
+        policy_hash: stats.session.policy_hash.clone(),
+    };
     if !stats.chain.valid
-        || stats.events_count != request.events_count
-        || stats.chain.head_hash != request.session.chain_head
+        || request.session != expected_session
+        || request.summary != expected_summary
+        || request.events_count != stats.events_count
+        || events != request.events
         || digest != request.events_digest
     {
         bail!(
@@ -78,9 +117,11 @@ fn ensure_archive(
         cwd: stats.session.cwd.clone(),
         started_at: stats.session.started_at,
         ended_at: stats.session.ended_at,
+        status: stats.session.status.clone(),
         total_tokens_in: stats.session.total_tokens_in,
         total_tokens_out: stats.session.total_tokens_out,
         total_cost_usd: stats.session.total_cost_usd,
+        policy_hash: stats.session.policy_hash.clone(),
         redacted_count: stats.redacted_count,
         chain_valid: stats.chain.valid,
         chain_head: stats.chain.head_hash.clone(),
@@ -121,8 +162,12 @@ async fn fetch_policy(args: CloudArgs, cmd: CloudPolicyFetchArgs) -> Result<i32>
         "schema": POLICY_SCHEMA,
         "org_id": verified.envelope.org_id,
         "version": verified.envelope.version,
+        "created_at": verified.envelope.created_at,
         "algorithm": verified.envelope.algorithm,
+        "public_key": verified.envelope.public_key,
         "key_id": verified.key_id,
+        "sha256": verified.envelope.sha256,
+        "signature": verified.envelope.signature,
         "payload_sha256": verified.payload_sha256,
         "yaml": verified.envelope.yaml,
         "policy_json": verified.policy_json,
@@ -153,6 +198,9 @@ async fn fetch_policy(args: CloudArgs, cmd: CloudPolicyFetchArgs) -> Result<i32>
 async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
     let (home, ledger, session_id) = open_session(&cmd.session)?;
     let client = client(&args)?;
+    // Validate the required export before creating or modifying archive state.
+    let source_export =
+        bbox_proxy::cloud::v2::load_source_export(&cmd.export, &ledger, &session_id)?;
     let archive_key = if cmd.archive || cmd.refresh_archive {
         Some(ArchiveKey::from_env()?)
     } else {
@@ -173,11 +221,13 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
     let request = match saved {
         Some((request, _)) if !cmd.refresh => {
             ensure_saved_sync_matches_ledger(&ledger, &session_id, &request)?;
+            if request.integrity.source_export != source_export {
+                bail!("saved sync source export differs from --export; rerun with --refresh");
+            }
             let saved_archive = request.integrity.archive.as_ref();
             match (&archive, saved_archive) {
                 (Some((envelope, _)), Some(descriptor))
-                    if descriptor.ciphertext_sha256 == envelope.ciphertext_sha256
-                        && descriptor.plaintext_sha256 == envelope.plaintext_sha256 =>
+                    if descriptor == &envelope.integrity() =>
                 {
                     request
                 }
@@ -198,6 +248,7 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
                 &ledger,
                 &session_id,
                 archive.as_ref().map(|(envelope, _)| envelope),
+                &source_export,
             )?;
             save_sync(&home, &request)?;
             request
@@ -216,12 +267,17 @@ async fn sync(args: CloudArgs, cmd: CloudSyncArgs) -> Result<i32> {
             )
         })?;
         let (upload_response, upload_bytes) = client
-            .upload_archive(upload_url, response.expires_at, envelope, raw_envelope)
+            .upload_archive(
+                upload_url,
+                response.expires_at,
+                envelope,
+                raw_envelope,
+                archive_key.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("archive key is required to upload an encrypted archive")
+                })?,
+            )
             .await?;
-        write_outbox_bytes(
-            &archive_response_path(&home, &session_id)?,
-            &upload_bytes,
-        )?;
+        write_outbox_bytes(&archive_response_path(&home, &session_id)?, &upload_bytes)?;
         archive_result = Some(json!({
             "receipt_id": upload_response.receipt.receipt_id,
             "key_id": envelope.key_id,
@@ -289,10 +345,18 @@ async fn archive(args: CloudArgs, cmd: CloudArchiveArgs) -> Result<i32> {
     let mut expires_at = None;
     if upload_url.is_none() {
         if let Some(bytes) = read_outbox_bytes(&sync_response_path(&home, &session_id)?)? {
-            let response: bbox_proxy::cloud::SyncResponse = serde_json::from_slice(&bytes)
-                .context("saved sync response is invalid")?;
-            if let Some(request) = load_saved_sync(&home, &session_id)?.map(|(r, _)| r) {
-                client.verify_sync_response(&request, &response)?;
+            let response: bbox_proxy::cloud::SyncResponse =
+                serde_json::from_slice(&bytes).context("saved sync response is invalid")?;
+            let (request, _) = load_saved_sync(&home, &session_id)?.ok_or_else(|| {
+                anyhow::anyhow!("saved sync response exists without its exact sync request")
+            })?;
+            client.verify_sync_response(&request, &response)?;
+            let descriptor =
+                request.integrity.archive.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("saved sync response has no archive descriptor")
+                })?;
+            if descriptor != &envelope.integrity() {
+                bail!("saved sync archive descriptor does not match the saved envelope");
             }
             upload_url = response.archive_upload_url;
             expires_at = response.expires_at;
@@ -318,12 +382,9 @@ async fn archive(args: CloudArgs, cmd: CloudArchiveArgs) -> Result<i32> {
         )
     })?;
     let (response, response_bytes) = client
-        .upload_archive(&upload_url, expires_at, &envelope, &raw_envelope)
+        .upload_archive(&upload_url, expires_at, &envelope, &raw_envelope, &key)
         .await?;
-    write_outbox_bytes(
-        &archive_response_path(&home, &session_id)?,
-        &response_bytes,
-    )?;
+    write_outbox_bytes(&archive_response_path(&home, &session_id)?, &response_bytes)?;
     let output = json!({
         "verified": true,
         "receipt_id": response.receipt.receipt_id,
@@ -359,7 +420,12 @@ async fn reconcile(args: CloudArgs, cmd: CloudReconcileArgs) -> Result<i32> {
         envelope.verify(None)?;
     }
     let (response, bytes) = client.reconcile(&session_id).await?;
-    client.verify_reconcile(&session_id, &response, saved_sync.as_ref(), archive.as_ref())?;
+    client.verify_reconcile(
+        &session_id,
+        &response,
+        saved_sync.as_ref(),
+        archive.as_ref(),
+    )?;
     write_outbox_bytes(&reconcile_path(&home, &session_id)?, &bytes)?;
     let output = json!({
         "verified": true,
@@ -367,7 +433,11 @@ async fn reconcile(args: CloudArgs, cmd: CloudReconcileArgs) -> Result<i32> {
         "status": response.status,
         "audit_status": response.audit_status,
         "archive_status": response.archive_status,
-        "receipt_id": response.receipt.as_ref().map(|r| r.receipt_id.clone()),
+        "receipt_id": response
+            .sync_receipt
+            .as_ref()
+            .or(response.receipt.as_ref())
+            .map(|r| r.receipt_id.clone()),
         "archive_upload_url": response.upload_url(),
         "expires_at": response.expires_at(),
         "archive": response.archive,
@@ -382,7 +452,10 @@ async fn reconcile(args: CloudArgs, cmd: CloudReconcileArgs) -> Result<i32> {
             output["receipt_id"].as_str().unwrap_or("none")
         );
         if let Some(url) = response.upload_url() {
-            println!("fresh archive upload URL available (expires {:?}): {url}", response.expires_at());
+            println!(
+                "fresh archive upload URL available (expires {:?}): {url}",
+                response.expires_at()
+            );
         }
     }
     Ok(0)

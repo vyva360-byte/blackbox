@@ -12,6 +12,7 @@ use std::time::Duration;
 use bbox_core::{now_ms, Approval, Ledger};
 use serde_json::{json, Value};
 
+pub mod archive;
 pub mod contract;
 pub mod v2;
 
@@ -20,12 +21,13 @@ pub use archive::{
     ARCHIVE_PLAINTEXT_SCHEMA, ARCHIVE_SCHEMA,
 };
 pub use v2::{
-    build_sync_request, events_digest, receipt_payload, sync_idempotency_key,
-    ArchiveUploadInfo, ArchiveUploadResponse, CloudError, CloudReceipt, CloudV2Client,
-    CloudV2Config, PinnedPublicKey, PolicyEnvelope, ReceiptExpectation, ReconcileArchive,
-    ReconcileResponse, SyncIntegrity, SyncRequest, SyncResponse, SyncSession, SyncSummary,
-    VerifiedPolicy, CLOUD_ORG_ENV, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS,
-    POLICY_PUBLIC_KEY_ENV, POLICY_SCHEMA, RECEIPT_SCHEMA, SYNC_SCHEMA,
+    build_sync_request, build_sync_request_with_source_export, events_digest, load_source_export,
+    policy_signing_payload, receipt_payload, sync_idempotency_key, ArchiveUploadInfo,
+    ArchiveUploadResponse, CloudError, CloudReceipt, CloudV2Client, CloudV2Config, PinnedPublicKey,
+    PolicyEnvelope, ReceiptExpectation, ReconcileArchive, ReconcileResponse,
+    SourceExportAttestation, SyncIntegrity, SyncRequest, SyncResponse, SyncSession, SyncSummary,
+    VerifiedPolicy, CLOUD_ORG_ENV, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_MS, POLICY_PUBLIC_KEY_ENV,
+    POLICY_SCHEMA, RECEIPT_SCHEMA, SOURCE_EXPORT_SCHEMA, SYNC_SCHEMA,
 };
 
 /// Cloud control plane connection settings.
@@ -68,8 +70,8 @@ pub struct RemoteApprovalDecision {
 }
 
 /// Validate a cloud approval wait response against the exact local approval.
-/// A timeout is represented as status=timed_out/decision=deny and is applied
-/// through `expire_approval`, not as an ordinary explicit deny.
+/// A timeout is represented as status=timed_out/decision=deny and applied
+/// through the local fail-open/fail-closed policy, not as an explicit denial.
 pub fn validate_remote_approval(
     approval: &Approval,
     state: &Value,
@@ -117,15 +119,25 @@ pub fn apply_remote_approval(
     ledger: &Ledger,
     approval: &Approval,
     remote: &RemoteApprovalDecision,
+    fail_closed: bool,
 ) -> bool {
     if remote.status == "timed_out" {
         let now = now_ms();
-        let _ = ledger.expire_approval(&approval.id, now);
+        if fail_closed {
+            let _ = ledger.expire_approval(&approval.id, now);
+            return ledger
+                .get_approval(&approval.id)
+                .ok()
+                .flatten()
+                .map(|a| a.status == "timed_out" && a.decision.as_deref() == Some("deny"))
+                .unwrap_or(false);
+        }
+        let _ = ledger.expire_approval_allow(&approval.id, now);
         return ledger
             .get_approval(&approval.id)
             .ok()
             .flatten()
-            .map(|a| a.status == "timed_out" && a.decision.as_deref() == Some("deny"))
+            .map(|a| a.status == "approved" && a.decision.as_deref() == Some("allow_once"))
             .unwrap_or(false);
     }
     ledger
@@ -138,9 +150,27 @@ pub fn apply_remote_approval(
         .is_ok()
 }
 
+fn urlencoding_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// Dispatch an approval to the cloud control plane and mirror the remote
-/// decision into the local ledger. Best-effort: all errors are swallowed.
-pub async fn dispatch_approval(cfg: CloudConfig, approval: Approval, ledger: Arc<Ledger>) {
+/// decision into the local ledger. Best-effort transport errors are swallowed;
+/// local ApprovalManager remains authoritative for timeout semantics.
+pub async fn dispatch_approval(
+    cfg: CloudConfig,
+    approval: Approval,
+    ledger: Arc<Ledger>,
+    fail_closed: bool,
+) {
     if approval.status != "pending" || approval.expires_at_ms <= now_ms() + 500 {
         return;
     }
@@ -215,8 +245,10 @@ pub async fn dispatch_approval(cfg: CloudConfig, approval: Approval, ledger: Arc
         }
 
         let wait_url = format!(
-            "{}/v1/approvals/{}/wait?timeout_ms=25000",
-            cfg.base_url, cloud_id
+            "{}/v1/approvals/{}/wait?timeout_ms=25000&session_id={}",
+            cfg.base_url,
+            cloud_id,
+            urlencoding_encode(&approval.session_id)
         );
         let wait_response = match client.get(&wait_url).bearer_auth(&cfg.token).send().await {
             Ok(r) => r,
@@ -261,7 +293,7 @@ pub async fn dispatch_approval(cfg: CloudConfig, approval: Approval, ledger: Arc
                 // contradictory status/decision instead of recording an approval.
                 return;
             };
-            let _ = apply_remote_approval(ledger.as_ref(), &approval, &remote);
+            let _ = apply_remote_approval(ledger.as_ref(), &approval, &remote, fail_closed);
             return;
         }
         // Pending after long-poll window: loop and check local state again.

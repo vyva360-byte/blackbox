@@ -277,6 +277,9 @@ pub struct CloudSyncArgs {
     /// Session id or `latest`
     #[arg(long, default_value = "latest")]
     pub session: String,
+    /// blackbox.session.v1 export created with `bbox export --include-events` (required)
+    #[arg(long, value_name = "FILE")]
+    pub export: PathBuf,
     /// Also encrypt and upload the redacted session archive
     #[arg(long)]
     pub archive: bool,
@@ -312,6 +315,72 @@ pub struct CloudReconcileArgs {
     /// Print JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DoctorArgs {
+    /// Print per-session hash chain verification results
+    #[arg(long)]
+    pub verify_chain: bool,
+    /// Audit the zero-telemetry egress posture and local port bindings
+    #[arg(long)]
+    pub audit_egress: bool,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportArgs {
+    /// Session id or `latest`
+    #[arg(long, default_value = "latest")]
+    pub session: String,
+    /// Write JSON to this file instead of stdout
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Include the full event list in the export
+    #[arg(long)]
+    pub include_events: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ApproveArgs {
+    /// Approval id (apr_...)
+    pub id: String,
+    /// Allow this single call
+    #[arg(long)]
+    pub allow_once: bool,
+    /// Allow this rule for the rest of the session
+    #[arg(long)]
+    pub allow_session: bool,
+    /// Deny the call
+    #[arg(long)]
+    pub deny: bool,
+    /// Also halt the session (only with --deny)
+    #[arg(long)]
+    pub halt: bool,
+    /// Actor name recorded in the ledger
+    #[arg(long, default_value = "cli")]
+    pub actor: String,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct McpShimArgs {
+    /// Policy preset or blackbox.yaml path (defaults to BBOX_POLICY_FILE or balanced)
+    #[arg(long)]
+    pub policy: Option<String>,
+    /// Hard session spend cap in USD (overrides policy)
+    #[arg(long, value_name = "USD")]
+    pub budget: Option<f64>,
+    /// Approval timeout in seconds (overrides policy)
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+    /// MCP server command, placed after `--`
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
