@@ -33,6 +33,7 @@ jobs:
       - name: Generate lockfile on approved CI runner
         run: |
           set -euo pipefail
+          export PATH="/var/lib/gitea-runner/.cargo/bin:$PATH"
           cargo generate-lockfile
           grep -q '^name = "aes-gcm"$' Cargo.lock
           grep -q '^name = "ed25519-dalek"$' Cargo.lock
