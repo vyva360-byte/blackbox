@@ -1,0 +1,48 @@
+name: OSS lockfile correction (temporary private transport)
+on:
+  push:
+    branches:
+      - oss-native-lockprep/ci-trigger
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  regenerate:
+    runs-on: ohio-gitea
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: oss-native-lockprep/f89d88b-20261228
+          fetch-depth: 1
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = "f89d88b23219a361172b57c30def8cd6eed52035"
+          test "$(git rev-parse 'HEAD^{tree}')" = "f567a5299bc76d6eeddd210dec6980fd106c0e9c"
+          test -z "$(git status --porcelain)"
+      - name: Generate lockfile on approved CI runner
+        run: |
+          cargo generate-lockfile
+          grep -q '^name = "aes-gcm"$' Cargo.lock
+          grep -q '^name = "ed25519-dalek"$' Cargo.lock
+          grep -q '^name = "hmac"$' Cargo.lock
+          grep -A30 '^name = "bbox-proxy"$' Cargo.lock | grep -E '^ "(aes-gcm|ed25519-dalek|hmac)"'
+          sha256sum Cargo.lock
+      - name: Publish private lock correction branch
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          test -n "$GITEA_TOKEN"
+          git config user.name "BLACKBOX Lock Repair CI"
+          git config user.email "blackbox-lock-repair@localhost"
+          git add -- Cargo.lock
+          git diff --cached --check
+          git commit -m "Regenerate Cargo.lock for strict cloud v2 crypto"
+          new_tree="$(git rev-parse 'HEAD^{tree}')"
+          new_commit="$(git rev-parse HEAD)"
+          echo "NEW_COMMIT=$new_commit"
+          echo "NEW_TREE=$new_tree"
+          git remote set-url origin "https://oauth2:${GITEA_TOKEN}@habiff-app-host.tail823ae1.ts.net:8449/vic/blackbox.git"
+          git push origin HEAD:refs/heads/oss-native-lockprep/f89d88b-lock-corrected
