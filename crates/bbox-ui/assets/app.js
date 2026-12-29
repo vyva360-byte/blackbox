@@ -34,6 +34,7 @@
     lastExpiredRefresh: 0,
     pollCount: 0,
     loadedOnce: false,
+    setupGuideOffered: false,
   };
 
   const DECISION_CLASS = {
@@ -357,6 +358,48 @@
     };
   }
 
+  // Fixed examples only; never interpolate arbitrary executables or arguments.
+  const SETUP_HARNESSES = new Set(['opencode', 'claude', 'codex', 'grok', 'hermes', 'openclaw', 'deepseek-harness']);
+
+  function setupCommand(harness) {
+    return SETUP_HARNESSES.has(harness)
+      ? 'bbox wrap --port 0 --policy balanced --budget 5.00 -- ' + harness
+      : 'No automatic command. Run bbox wrap --help and consult your client configuration.';
+  }
+
+  function setupEvidence(detail, sessionId) {
+    if (!sessionId || !detail || !detail.session || detail.session.id !== sessionId || !Array.isArray(detail.events)) {
+      return { loaded: false, count: 0, llm: false, tool: false };
+    }
+    const events = detail.events;
+    return {
+      loaded: true, count: events.length,
+      llm: events.some((e) => e && (e.kind === 'llm_call' || e.kind === 'llm_blocked')),
+      tool: events.some((e) => e && (e.kind === 'tool_call' || e.kind === 'tool_blocked')),
+    };
+  }
+
+  function renderSetupGuide() {
+    const guide = $('setupGuide');
+    if (!guide) return;
+    const evidence = setupEvidence(state.detail, state.viewSession);
+    const message = !evidence.loaded
+      ? 'No matching session data loaded. Connection is not verified.'
+      : 'Last loaded session: ' + fmtInt(evidence.count) + ' event(s). '
+        + (evidence.llm ? 'LLM route event observed. ' : 'LLM route not yet evidenced. ')
+        + (evidence.tool ? 'MCP tool event observed.' : 'MCP tool route not yet evidenced.');
+    const status = $('setupEvidence');
+    if (status.textContent !== message) status.textContent = message;
+    if (evidence.loaded && evidence.count === 0 && !state.setupGuideOffered) {
+      state.setupGuideOffered = true;
+      guide.open = true;
+    }
+  }
+
+  function updateSetupCommand() {
+    $('setupCommand').textContent = setupCommand($('setupHarness').value);
+  }
+
   function renderTimeline(force) {
     const list = $('timelineList');
     const empty = $('timelineEmpty');
@@ -366,6 +409,7 @@
     const events = currentDetail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
     const terms = state.timelineQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const filtered = events.filter((ev) => passesFilter(ev) && matchesTimelineQuery(ev, terms));
+    renderSetupGuide();
     const count = $('timelineCount');
     const countText = awaitingDetail
       ? 'Waiting for session data'
@@ -395,7 +439,9 @@
       list.innerHTML = '';
       empty.classList.remove('hidden');
       if (events.length === 0) {
-        empty.innerHTML = '<strong>No events recorded yet.</strong>Start a wrapped agent with <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or point a harness at <code>http://127.0.0.1:4242/v1/&lt;provider&gt;</code>. Every prompt, tool call, token and dollar spent lands here.';
+        empty.innerHTML = currentDetail && Array.isArray(detail.events)
+          ? '<strong>No events recorded yet.</strong>Use the harness connection guide above. Only traffic routed through BLACKBOX or its MCP shim is recorded.'
+          : '<strong>No session selected.</strong>Use the harness connection guide or choose a recorded session.';
       } else {
         empty.innerHTML = '<strong>No events match your search and filters.</strong>Clear the search or choose another event category.';
       }
@@ -1013,6 +1059,12 @@
       });
       renderTimeline(true);
     });
+
+    if ($('setupGuide')) {
+      $('setupHarness').addEventListener('change', updateSetupCommand);
+      updateSetupCommand();
+      renderSetupGuide();
+    }
 
     const search = $('timelineSearch');
     const clearSearch = $('clearTimelineSearch');

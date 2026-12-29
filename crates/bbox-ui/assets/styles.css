@@ -570,6 +570,21 @@ a:hover { text-decoration: underline; }
 /* Timeline                                                            */
 /* ------------------------------------------------------------------ */
 /* Metadata search operates on the already-loaded session timeline. */
+.setup-guide {
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+  color: var(--text-2); font-size: 13px; line-height: 1.55;
+}
+.setup-guide summary { color: var(--text); font-weight: 650; cursor: pointer; }
+.setup-guide summary:focus-visible, .setup-guide select:focus-visible { outline: 2px solid var(--solar-b); outline-offset: 3px; }
+.setup-guide ol { padding-inline-start: 1.35rem; margin: 10px 0 0; }
+.setup-guide li { margin: 8px 0; }
+.setup-guide p { margin: 6px 0; }
+.setup-guide strong { color: var(--text); }
+.setup-guide label { display: block; margin-top: 6px; font-weight: 600; }
+.setup-guide select { max-width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; background: var(--void); color: var(--text); }
+.setup-command { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; margin: 7px 0; background: var(--void); color: var(--text); border-radius: 6px; user-select: text; }
+.setup-evidence { font-weight: 600; color: var(--text); }
+
 .timeline-search { display: grid; gap: 6px; margin-bottom: 12px; }
 .timeline-search label { color: var(--text-2); font-size: 12px; font-weight: 600; }
 .timeline-search-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

@@ -62,6 +62,19 @@ Linux musl.
 
 ## Quickstart
 
+Start with a local, no-agent installation check: run `bbox --version` and
+`bbox ui --headless-smoke`. The smoke check confirms the local Inspector only;
+it does not validate a provider, API key, or harness. The Inspector's **Connect
+your first harness** guide gives command examples for supported CLI clients and
+shows evidence from the selected session's last loaded metadata.
+
+If another Inspector is already running, add `--port 0` to `bbox wrap` to choose
+a free local port. Open the new session's printed Inspector URL. Do not assume
+a previous browser tab follows that session. Only requests routed through the
+BLACKBOX proxy and MCP tools connected through its shim are captured; verify a
+recorded LLM event and, where applicable, an MCP tool event before relying on
+coverage. A blocked event confirms interception, not successful execution.
+
 ```powershell
 # 1. Wrap any agent with a $5 spend cap and zero-trust guardrails.
 #    (or use --policy balanced for the default: redact + ask before destructive actions)

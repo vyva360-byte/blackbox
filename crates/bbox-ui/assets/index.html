@@ -129,6 +129,34 @@
           <span id="timelineCount" class="timeline-count" role="status" aria-live="polite">Waiting for session data</span>
         </div>
       </div>
+      <details class="setup-guide" id="setupGuide">
+        <summary>Connect your first harness</summary>
+        <p>Nothing here starts an agent, reads credentials, or makes provider requests. Run a command yourself only when ready.</p>
+        <ol>
+          <li><strong>Check the local installation.</strong> In a terminal run <code>bbox --version</code>, then <code>bbox ui --headless-smoke</code>. This checks the local Inspector, not provider or harness connectivity.</li>
+          <li>
+            <strong>Choose a CLI harness you already installed.</strong>
+            <label for="setupHarness">Installed harness</label>
+            <select id="setupHarness">
+              <option value="opencode">OpenCode</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex CLI</option>
+              <option value="grok">Grok CLI</option>
+              <option value="hermes">Hermes</option>
+              <option value="openclaw">OpenClaw</option>
+              <option value="deepseek-harness">DeepSeek Harness</option>
+              <option value="manual">Other / GUI / manual setup</option>
+            </select>
+            <pre id="setupCommand" class="setup-command" aria-live="polite">bbox wrap --port 0 --policy balanced --budget 5.00 -- opencode</pre>
+            <p>This is an example $5 cap for proxied usage, not permission to spend. <code>--port 0</code> chooses a free local port so this Inspector need not be stopped. Open the Inspector URL printed by the new wrapped session; this tab may belong to another session.</p>
+            <p>For GUI/custom clients, see <code>bbox wrap --help</code> and configure the client explicitly. A wrapper does not prove every provider or MCP server routes through BLACKBOX.</p>
+          </li>
+          <li>
+            <strong>Verify recording, not just a running window.</strong> When ready, perform a harmless action you choose in the wrapped harness and check its own Inspector. Confirm an LLM event and, if using MCP tools, configure the server through <code>bbox mcp-shim --help</code> and confirm a tool event. A recorded or blocked event is not proof that the provider succeeded or that all traffic is protected.
+            <p class="setup-evidence" id="setupEvidence" role="status" aria-live="polite">No matching session data loaded. Connection is not verified.</p>
+          </li>
+        </ol>
+      </details>
       <div id="timelineList" class="timeline" aria-live="polite"></div>
       <div class="empty hidden" id="timelineEmpty"></div>
     </section>
