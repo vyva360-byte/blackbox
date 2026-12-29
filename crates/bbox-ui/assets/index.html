@@ -115,10 +115,18 @@
           <p class="view-sub">Every proxied LLM call and gated tool call, hash-chained into the local ledger.</p>
         </div>
         <div class="chips" id="eventFilters" role="group" aria-label="Filter events">
-          <button class="chip-btn active" type="button" data-filter="all">All</button>
-          <button class="chip-btn" type="button" data-filter="llm">LLM</button>
-          <button class="chip-btn" type="button" data-filter="tool">Tools</button>
-          <button class="chip-btn" type="button" data-filter="blocked">Blocked &amp; Redacted</button>
+          <button class="chip-btn active" type="button" data-filter="all" aria-pressed="true">All</button>
+          <button class="chip-btn" type="button" data-filter="llm" aria-pressed="false">LLM</button>
+          <button class="chip-btn" type="button" data-filter="tool" aria-pressed="false">Tools</button>
+          <button class="chip-btn" type="button" data-filter="blocked" aria-pressed="false">Blocked &amp; Redacted</button>
+        </div>
+      </div>
+      <div class="timeline-search">
+        <label for="timelineSearch">Search event metadata</label>
+        <div class="timeline-search-controls">
+          <input id="timelineSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Event #, kind, decision, provider, model, tool" aria-describedby="timelineCount" />
+          <button id="clearTimelineSearch" class="chip-btn" type="button" disabled>Clear search</button>
+          <span id="timelineCount" class="timeline-count" role="status" aria-live="polite">Waiting for session data</span>
         </div>
       </div>
       <div id="timelineList" class="timeline" aria-live="polite"></div>

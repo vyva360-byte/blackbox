@@ -569,6 +569,25 @@ a:hover { text-decoration: underline; }
 /* ------------------------------------------------------------------ */
 /* Timeline                                                            */
 /* ------------------------------------------------------------------ */
+/* Metadata search operates on the already-loaded session timeline. */
+.timeline-search { display: grid; gap: 6px; margin-bottom: 12px; }
+.timeline-search label { color: var(--text-2); font-size: 12px; font-weight: 600; }
+.timeline-search-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.timeline-search input {
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font: inherit;
+  font-size: 12px;
+}
+.timeline-search input:focus-visible { outline: 2px solid var(--solar-b); outline-offset: 2px; }
+.timeline-search .chip-btn:disabled { opacity: 0.55; cursor: default; }
+.timeline-count { color: var(--text-2); font-family: var(--mono); font-size: 11px; }
 .timeline { display: flex; flex-direction: column; gap: 8px; }
 .event {
   display: grid;

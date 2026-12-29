@@ -23,6 +23,7 @@
     rewindResult: null,
     expandedEvents: new Set(),
     filter: 'all',
+    timelineQuery: '',
     tab: 'timeline',
     allSessions: true,
     connected: false,
@@ -284,6 +285,20 @@
     return true;
   }
 
+  // Search only the event metadata already visible in the Inspector.
+  // Never inspect raw payload content or make an additional request.
+  function matchesTimelineQuery(ev, terms) {
+    if (terms.length === 0) return true;
+    const kind = String(ev.kind || '');
+    const decision = String(ev.decision || '');
+    const fields = [
+      ev.seq, padSeq(ev.seq), kind, kind.replace(/_/g, ' '),
+      decision, DECISION_LABEL[decision], ev.provider, ev.model, ev.tool_name,
+    ].filter((field) => field !== null && field !== undefined);
+    const text = fields.join(' ').toLowerCase();
+    return terms.every((term) => text.includes(term));
+  }
+
   function eventView(ev) {
     const p = parsePayload(ev.payload_json) || {};
     const kind = String(ev.kind || 'event');
@@ -346,21 +361,34 @@
     const list = $('timelineList');
     const empty = $('timelineEmpty');
     const detail = state.detail;
-    const events = detail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
-    const filtered = events.filter(passesFilter);
+    const currentDetail = detail && detail.session && detail.session.id === state.viewSession;
+    const awaitingDetail = (!state.viewSession && !state.loadedOnce) || Boolean(state.viewSession && !currentDetail);
+    const events = currentDetail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
+    const terms = state.timelineQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = events.filter((ev) => passesFilter(ev) && matchesTimelineQuery(ev, terms));
+    const count = $('timelineCount');
+    const countText = awaitingDetail
+      ? 'Waiting for session data'
+      : `Showing ${fmtInt(filtered.length)} of ${fmtInt(events.length)} events`;
+    if (count.textContent !== countText) count.textContent = countText;
     const sig = [
       state.viewSession || '',
       state.filter,
+      terms.join(' '),
+      awaitingDetail,
+      events.length,
       filtered.map((e) => `${e.seq}:${e.decision}:${e.redacted_count}:${e.cost_usd}:${e.tokens_in}:${e.tokens_out}`).join(','),
       Array.from(state.expandedEvents).sort().join(','),
     ].join('|');
     if (!force && sig === state.lastTimelineSig) return;
     state.lastTimelineSig = sig;
 
-    if (!state.viewSession && !state.loadedOnce) {
+    if (awaitingDetail) {
       list.innerHTML = '';
       empty.classList.remove('hidden');
-      empty.innerHTML = '<strong>Connecting to the local ledger…</strong>Waiting for session data from the BLACKBOX server.';
+      empty.innerHTML = state.viewSession
+        ? '<strong>Loading selected session…</strong>Waiting for its timeline from the BLACKBOX server.'
+        : '<strong>Connecting to the local ledger…</strong>Waiting for session data from the BLACKBOX server.';
       return;
     }
     if (filtered.length === 0) {
@@ -369,7 +397,7 @@
       if (events.length === 0) {
         empty.innerHTML = '<strong>No events recorded yet.</strong>Start a wrapped agent with <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or point a harness at <code>http://127.0.0.1:4242/v1/&lt;provider&gt;</code>. Every prompt, tool call, token and dollar spent lands here.';
       } else {
-        empty.innerHTML = '<strong>No events match this filter.</strong>Choose “All” to see the full session timeline.';
+        empty.innerHTML = '<strong>No events match your search and filters.</strong>Clear the search or choose another event category.';
       }
       return;
     }
@@ -898,6 +926,7 @@
     state.rewindResult = null;
     state.expandedEvents = new Set();
     state.lastTimelineSig = '';
+    renderTimeline(true);
     refreshAll(state.tab === 'diff', true).then(() => {
       if (state.tab === 'diff') loadDiff(true);
     });
@@ -978,9 +1007,34 @@
       const btn = event.target.closest('[data-filter]');
       if (!btn) return;
       state.filter = btn.getAttribute('data-filter');
-      document.querySelectorAll('#eventFilters .chip-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('#eventFilters .chip-btn').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
       renderTimeline(true);
     });
+
+    const search = $('timelineSearch');
+    const clearSearch = $('clearTimelineSearch');
+    const updateSearch = () => {
+      state.timelineQuery = search.value;
+      clearSearch.disabled = search.value.length === 0;
+      renderTimeline(false);
+    };
+    const resetSearch = () => {
+      search.value = '';
+      updateSearch();
+      search.focus();
+    };
+    search.addEventListener('input', updateSearch);
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && search.value) {
+        event.preventDefault();
+        event.stopPropagation();
+        resetSearch();
+      }
+    });
+    clearSearch.addEventListener('click', resetSearch);
 
     $('timelineList').addEventListener('click', (event) => {
       const btn = event.target.closest('[data-toggle-seq]');
