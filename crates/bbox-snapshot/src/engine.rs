@@ -91,6 +91,16 @@ fn archive_occupied(path: &Path) -> Result<bool, SnapshotError> {
     }
 }
 
+fn check_rewind_deadline(
+    expires_at: Option<Instant>,
+    now: Instant,
+) -> Result<(), SnapshotError> {
+    if expires_at.is_some_and(|deadline| now >= deadline) {
+        return Err(SnapshotError::StalePlan);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 enum TargetState {
     Present { sha256: String, mode: Option<i64> },
@@ -1035,6 +1045,9 @@ impl SnapshotEngine {
             let src = self.workspace_identity.join(rel_to_pathbuf(rel)?);
             self.archive_source_matches(&src, cur)?;
         }
+        // Full archive revalidation can consume the remainder of the
+        // receipt lifetime. Reject before any planned mutation.
+        check_rewind_deadline(expires_at, Instant::now())?;
 
         let mut report = RewindReport {
             session_id: self.session_id.clone(),
@@ -1073,6 +1086,12 @@ impl SnapshotEngine {
                     }
                     return Err(error);
                 }
+            }
+            // The first per-path guard may also be slow. Check the deadline
+            // before commencing writes, but do not stop an already-started
+            // rewind merely because its preview expires mid-operation.
+            if report.restored + report.recreated + report.trashed == 0 {
+                check_rewind_deadline(expires_at, Instant::now())?;
             }
             match (target, current) {
                 (
@@ -1445,6 +1464,23 @@ impl SnapshotEngine {
 #[cfg(all(test, unix))]
 mod archive_tests {
     use super::*;
+
+    #[test]
+    fn rewind_deadline_rejects_expiry_after_validation_at_exact_boundary() {
+        let before = Instant::now();
+        let deadline = before + Duration::from_secs(1);
+        assert!(check_rewind_deadline(Some(deadline), before).is_ok());
+        assert!(matches!(
+            check_rewind_deadline(Some(deadline), deadline),
+            Err(SnapshotError::StalePlan)
+        ));
+        let after = deadline + Duration::from_secs(1);
+        assert!(matches!(
+            check_rewind_deadline(Some(deadline), after),
+            Err(SnapshotError::StalePlan)
+        ));
+        assert!(check_rewind_deadline(None, after).is_ok());
+    }
 
     #[test]
     fn selected_destination_appearing_after_preflight_is_not_overwritten() {
