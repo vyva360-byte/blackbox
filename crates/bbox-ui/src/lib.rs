@@ -467,43 +467,6 @@ impl RewindPlans {
     }
 }
 
-#[cfg(test)]
-mod rewind_plan_tests {
-    use super::*;
-
-    #[test]
-    fn receipt_expiry_replay_and_wrong_session_are_rejected() {
-        let mut store = RewindPlans::default();
-        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
-        assert!(store.consume(&id, "s_b", None).is_err());
-        assert!(store.consume(&id, "s_a", None).is_err());
-        let id = store.issue("s_a".into(), Some(3), "digest".into()).unwrap();
-        assert!(store.consume(&id, "s_a", None).is_err());
-        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
-        store.plans.get_mut(&id).unwrap().expires_at = Instant::now();
-        assert!(store.consume(&id, "s_a", None).is_err());
-        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
-        assert_eq!(
-            store.consume(&id, "s_a", None).unwrap().fingerprint,
-            "digest"
-        );
-        assert!(store.consume(&id, "s_a", None).is_err());
-    }
-
-    #[test]
-    fn bounded_store_prunes_expired_receipts_without_evicting_live_ones() {
-        let mut store = RewindPlans::default();
-        for _ in 0..REWIND_PLAN_CAP {
-            store.issue("s_a".into(), None, "digest".into()).unwrap();
-        }
-        assert!(store.issue("s_a".into(), None, "digest".into()).is_err());
-        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
-        store.plans.values_mut().next().unwrap().expires_at = Instant::now();
-        assert!(store.issue("s_a".into(), None, "digest".into()).is_ok());
-        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
-    }
-}
-
 fn rewind_error(err: SnapshotError, dry_run: bool) -> ApiError {
     match err {
         error @ SnapshotError::StalePlan => {
@@ -805,4 +768,41 @@ pub async fn serve(
     state: ProxyState,
 ) -> Result<(), std::io::Error> {
     axum::serve(listener, full_router(state)).await
+}
+
+#[cfg(test)]
+mod rewind_plan_tests {
+    use super::*;
+
+    #[test]
+    fn receipt_expiry_replay_and_wrong_session_are_rejected() {
+        let mut store = RewindPlans::default();
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        assert!(store.consume(&id, "s_b", None).is_err());
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), Some(3), "digest".into()).unwrap();
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        store.plans.get_mut(&id).unwrap().expires_at = Instant::now();
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        assert_eq!(
+            store.consume(&id, "s_a", None).unwrap().fingerprint,
+            "digest"
+        );
+        assert!(store.consume(&id, "s_a", None).is_err());
+    }
+
+    #[test]
+    fn bounded_store_prunes_expired_receipts_without_evicting_live_ones() {
+        let mut store = RewindPlans::default();
+        for _ in 0..REWIND_PLAN_CAP {
+            store.issue("s_a".into(), None, "digest".into()).unwrap();
+        }
+        assert!(store.issue("s_a".into(), None, "digest".into()).is_err());
+        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
+        store.plans.values_mut().next().unwrap().expires_at = Instant::now();
+        assert!(store.issue("s_a".into(), None, "digest".into()).is_ok());
+        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
+    }
 }
