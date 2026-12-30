@@ -12,6 +12,10 @@ pub enum SnapshotError {
     Notify(String),
     #[error("file lock error: {0}")]
     Lock(String),
+    #[error("rollback preview is stale or the workspace cannot be safely verified; create a fresh preview")]
+    StalePlan,
+    #[error("rollback interrupted; inspect the original workspace before retrying: {0}")]
+    RewindInterrupted(String),
     #[error("invalid snapshot request: {0}")]
     Invalid(String),
 }

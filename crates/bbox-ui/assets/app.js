@@ -733,8 +733,9 @@
   }
 
   // A preview is consent for one session and step, not whichever tab is
-  // selected when a network response or click arrives. No server-side CAS is
-  // implied: the workspace may still change between preview and execution.
+  // selected when a network response or click arrives. The server binds the
+  // preview to workspace state and consumes its plan id on confirmation.
+  // External editors are not locked by BLACKBOX; keep the workspace quiet.
   function rewindTarget() {
     return { sessionId: state.viewSession, step: state.diffStep ?? null, epoch: state.rewindEpoch };
   }
@@ -747,6 +748,8 @@
   function validRewindReport(report, target, dryRun) {
     if (!report || report.session_id !== target.sessionId || report.step !== target.step ||
         report.dry_run !== dryRun || !Array.isArray(report.actions)) return false;
+    if (dryRun && (typeof report.plan_id !== 'string' || !/^rp_[0-9a-f]{12}$/.test(report.plan_id) ||
+        !Number.isSafeInteger(report.expires_in_ms) || report.expires_in_ms <= 0 || report.expires_in_ms > 60000)) return false;
     const counts = { restore: 0, recreate: 0, trash: 0, unchanged: 0 };
     for (const action of report.actions) {
       if (!action || typeof action.path !== 'string' ||
@@ -810,6 +813,7 @@
       <div class="rewind-sub">Session <span class="mono">${esc(plan.session_id)}</span> · ${plan.step === null ? 'session baseline' : 'step ' + esc(plan.step)}. ${nothing
         ? 'The workspace already matches the session baseline — nothing needs to be rewound.'
         : `This will restore <strong>${fmtInt(plan.restored)}</strong> modified file(s), recreate <strong>${fmtInt(plan.recreated)}</strong> deleted file(s), and archive <strong>${fmtInt(plan.trashed)}</strong> newly created file(s) to <code>~/.blackbox/rewound/${esc(plan.session_id)}/</code>. Nothing is deleted.`}</div>
+      <p class="rewind-sub">This single-use preview expires in up to ${fmtInt(Math.ceil(plan.expires_in_ms / 1000))} seconds. Pause other workspace writers; changed state requires a fresh preview.</p>
       <div class="rewind-counts">
         <span class="badge orange">${fmtInt(plan.restored)} restore</span>
         <span class="badge blue">${fmtInt(plan.recreated)} recreate</span>
@@ -863,7 +867,7 @@
         body: JSON.stringify(body),
       });
       if (!sameRewindTarget(target)) return;
-      if (!validRewindReport(report, target, true)) throw new Error('Rollback preview does not match this session and step.');
+      if (!validRewindReport(report, target, true)) throw new Error('Rollback preview does not match this session and step or has no valid server receipt.');
       state.rewindPlan = report;
       state.rewindContext = target;
       renderRewindPanel();
@@ -899,7 +903,7 @@
     if (btn) btn.disabled = true;
     renderRewindPanel();
     try {
-      const body = { dry_run: false };
+      const body = { dry_run: false, plan_id: plan.plan_id };
       if (target.step !== null) body.step = target.step;
       const report = await api(`/api/sessions/${encodeURIComponent(target.sessionId)}/rewind`, {
         method: 'POST',

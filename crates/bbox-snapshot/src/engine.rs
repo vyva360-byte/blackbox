@@ -4,22 +4,25 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bbox_core::{gen_id, now_ms, FileSnapshot, FileVersion, Ledger};
+use bbox_core::{gen_id, now_ms, sha256_file, sha256_hex, FileSnapshot, FileVersion, Ledger};
 use notify::{RecursiveMode, Watcher};
 
 use crate::diff::make_file_diff;
 use crate::error::SnapshotError;
 use crate::retry::{is_cross_device, lock_message, retry_io, DEFAULT_FS_ATTEMPTS};
-use crate::scan::{read_blob, rel_to_pathbuf, scan_workspace, store_blob_from_file, ScanResult};
+use crate::scan::{
+    file_mode, read_blob, rel_to_pathbuf, scan_workspace, store_blob_from_file, ScanResult,
+    ScannedFile,
+};
 use crate::types::{
     BaselineReport, DiffStats, RefreshReport, RewindAction, RewindReport, SessionDiff,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 enum TargetState {
     Present { sha256: String, mode: Option<i64> },
     Absent,
@@ -93,6 +96,25 @@ fn mode_matches(_current: i64, _target: Option<i64>) -> bool {
     true
 }
 
+// All engines in this runtime that address the same canonical workspace use
+// the same operation lock, including the watcher, diff and API rewind engines.
+// This coordinates BLACKBOX operations in this process, not external editors
+// or independent BLACKBOX processes.
+fn workspace_lock(identity: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(identity).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(identity.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// Content-addressed shadow filesystem engine for one session.
 ///
 /// `begin_session` records a baseline manifest (with blobs), `refresh` captures
@@ -105,7 +127,8 @@ pub struct SnapshotEngine {
     ledger: Arc<Ledger>,
     session_id: String,
     config: SnapshotConfig,
-    op_lock: Mutex<()>,
+    workspace_identity: PathBuf,
+    op_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for SnapshotEngine {
@@ -127,13 +150,19 @@ impl SnapshotEngine {
         session_id: &str,
         config: SnapshotConfig,
     ) -> Result<Self, SnapshotError> {
+        // Keep construction compatible for missing paths, which existing
+        // operations reject. Guarded rewinds require a fresh canonical match.
+        let identity =
+            fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let op_lock = workspace_lock(&identity);
         Ok(Self {
             home: home.to_path_buf(),
             workspace_root: workspace_root.to_path_buf(),
             ledger,
             session_id: session_id.to_string(),
             config,
-            op_lock: Mutex::new(()),
+            workspace_identity: identity,
+            op_lock,
         })
     }
 
@@ -709,9 +738,165 @@ impl SnapshotEngine {
     /// `<home>/rewound/<session-id>/`. With `dry_run = true` nothing is touched.
     pub fn rewind(&self, step: Option<i64>, dry_run: bool) -> Result<RewindReport, SnapshotError> {
         let _guard = self.lock_op();
+        self.rewind_locked(step, dry_run, false, None, None)
+            .map(|(report, _)| report)
+    }
+
+    /// Read a guarded plan plus a fingerprint of its current and target state.
+    /// The receipt owner must keep the fingerprint server-side, never trust one
+    /// supplied by a client. The snapshot/target identity is checked again
+    /// under the same workspace operation lock before any rewind writes.
+    pub fn preview_rewind(&self, step: Option<i64>) -> Result<(RewindReport, String), SnapshotError> {
+        let _guard = self.op_lock.lock()
+            .map_err(|_| SnapshotError::Lock("workspace operation lock poisoned".into()))?;
+        let (report, fingerprint) = self.rewind_locked(step, true, true, None, None)?;
+        let fingerprint = fingerprint
+            .ok_or_else(|| SnapshotError::Invalid("missing guarded plan".into()))?;
+        Ok((report, fingerprint))
+    }
+
+    /// Confirm only the exact fingerprint issued by a guarded preview. A new
+    /// preview is required after any uncertainty. Direct CLI rewind remains an
+    /// explicit, separate operator action and retains its old contract.
+    pub fn confirm_rewind(
+        &self,
+        step: Option<i64>,
+        fingerprint: &str,
+        expires_at: Instant,
+    ) -> Result<RewindReport, SnapshotError> {
+        let _guard = self.op_lock.lock()
+            .map_err(|_| SnapshotError::Lock("workspace operation lock poisoned".into()))?;
+        self.rewind_locked(step, false, true, Some(fingerprint), Some(expires_at))
+            .map(|(report, _)| report)
+    }
+
+    fn guard_workspace(&self) -> Result<(), SnapshotError> {
+        if fs::canonicalize(&self.workspace_root)? != self.workspace_identity {
+            return Err(SnapshotError::StalePlan);
+        }
+        Ok(())
+    }
+
+    // A skipped, symlinked, unreadable or non-file target must not be mistaken
+    // for an absent file. Check each component before accessing target content.
+    fn guard_current(
+        &self,
+        rel: &str,
+        expected: Option<&ScannedFile>,
+    ) -> Result<(), SnapshotError> {
+        self.guard_workspace()?;
+        let relative = rel_to_pathbuf(rel)?;
+        let mut path = self.workspace_identity.clone();
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return if expected.is_none() {
+                        Ok(())
+                    } else {
+                        Err(SnapshotError::StalePlan)
+                    };
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(SnapshotError::StalePlan);
+            }
+            if parts.peek().is_some() {
+                if !meta.is_dir() {
+                    return Err(SnapshotError::StalePlan);
+                }
+            } else {
+                let Some(expected) = expected else {
+                    return Err(SnapshotError::StalePlan);
+                };
+                if !meta.is_file()
+                    || meta.len() != expected.size
+                    || file_mode(&meta) != expected.mode
+                    || sha256_file(&path)? != expected.sha256
+                {
+                    return Err(SnapshotError::StalePlan);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn guarded_fingerprint(
+        &self,
+        step: Option<i64>,
+        scan: &ScanResult,
+        targets: &BTreeMap<String, TargetState>,
+    ) -> Result<String, SnapshotError> {
+        self.guard_workspace()?;
+        let mut paths: BTreeSet<String> = targets.keys().cloned().collect();
+        paths.extend(scan.files.keys().cloned());
+        for path in &paths {
+            // The legacy CLI may restore a tracked oversized file; a guarded
+            // preview cannot compare its unseen hash and must fail closed.
+            if scan.skipped_large_paths.contains(path) {
+                return Err(SnapshotError::StalePlan);
+            }
+            let current = scan.files.get(path);
+            self.guard_current(path, current)?;
+            if let Some(TargetState::Present { sha256, .. }) = targets.get(path) {
+                if current.map(|file| file.sha256.as_str()) != Some(sha256.as_str()) {
+                    // Verify every required target blob before any planned
+                    // write, not only when its turn is reached.
+                    read_blob(&self.home, sha256)?;
+                }
+            }
+        }
+        let current: BTreeMap<_, _> = scan
+            .files
+            .iter()
+            .map(|(path, file)| (path, (&file.sha256, file.mode, file.size)))
+            .collect();
+        let versions = self.ledger.list_file_versions(&self.session_id)?;
+        let bytes = serde_json::to_vec(&(
+            &self.workspace_identity,
+            &self.session_id,
+            step,
+            targets,
+            current,
+            &scan.skipped_large_paths,
+            versions,
+        ))
+        .map_err(bbox_core::CoreError::from)?;
+        Ok(sha256_hex(&bytes))
+    }
+
+    fn rewind_locked(
+        &self,
+        step: Option<i64>,
+        dry_run: bool,
+        guarded: bool,
+        expected: Option<&str>,
+        expires_at: Option<Instant>,
+    ) -> Result<(RewindReport, Option<String>), SnapshotError> {
         let started = Instant::now();
+        if expires_at.is_some_and(|deadline| started >= deadline) {
+            return Err(SnapshotError::StalePlan);
+        }
+        if guarded {
+            self.guard_workspace()?;
+        }
         let (_report, scan) = self.refresh_locked()?;
         let targets = self.resolve_targets(step)?;
+        let fingerprint = if guarded {
+            Some(self.guarded_fingerprint(step, &scan, &targets)?)
+        } else {
+            None
+        };
+        if let Some(expected) = expected {
+            if fingerprint.as_deref() != Some(expected)
+                || expires_at.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(SnapshotError::StalePlan);
+            }
+        }
 
         let mut report = RewindReport {
             session_id: self.session_id.clone(),
@@ -738,6 +923,19 @@ impl SnapshotEngine {
             }
             let target = targets.get(&path).cloned().unwrap_or(TargetState::Absent);
             let current = scan.files.get(&path);
+            // An outside writer can still race a filesystem operation.
+            // Recheck the planned path immediately before its mutation to
+            // reduce that window; do not claim a filesystem transaction.
+            if guarded && !dry_run {
+                if let Err(error) = self.guard_current(&path, current) {
+                    // A noncooperating writer may have changed a later path
+                    // after earlier actions completed. Communicate uncertainty.
+                    if report.restored + report.recreated + report.trashed > 0 {
+                        return Err(SnapshotError::RewindInterrupted(error.to_string()));
+                    }
+                    return Err(error);
+                }
+            }
             match (target, current) {
                 (
                     TargetState::Present {
@@ -826,7 +1024,7 @@ impl SnapshotEngine {
 
         report.workspace_clean = self.verify_clean(&targets)?;
         report.duration_ms = started.elapsed().as_millis() as u64;
-        Ok(report)
+        Ok((report, fingerprint))
     }
 
     fn write_file_retry(&self, path: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {

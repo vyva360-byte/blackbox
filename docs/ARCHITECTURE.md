@@ -333,12 +333,34 @@ Jakarta Sans + JetBrains Mono typography.
 | `GET /api/sessions/:id` | Session detail + events + chain verification + pending approvals. |
 | `GET /api/sessions/:id/events?last=N` | Ledger events (ascending `seq`). |
 | `GET /api/sessions/:id/diff?step=<seq>` | Structured + unified diff for the session workspace. |
-| `POST /api/sessions/:id/rewind` | Body `{dry_run?, step?}` → runs `SnapshotEngine::rewind`, returns report. |
+| `POST /api/sessions/:id/rewind` | Preview: `{dry_run:true, step?}` returns report + `plan_id` + `expires_in_ms`. Confirm: `{dry_run:false, step?, plan_id}` for that exact preview; stale/missing receipts return 409. |
 | `GET /api/approvals?session_id=&status=` | List approvals (e.g. `status=pending`). |
 | `POST /api/approvals/:id/decision` | Body `{decision:"allow_once"\|"allow_session"\|"deny", actor?, halt?}`. 404 unknown, 409 already decided. |
 | `POST /api/sessions/:id/halt` | Marks the session `halted` (proxy rejects further LLM calls with 423). |
 | `GET /api/stream` | Server-Sent Events: `hello`, live ledger/approval bus events, periodic keepalive. |
 | `/v1/{provider}/*`, `GET /health` | Proxy routes on the same listener so a wrapped agent and the inspector share `:4242`. |
+
+**Rollback API compatibility:** old clients that sent an empty body or
+`{dry_run:false}` now receive `409 REWIND_PLAN_REQUIRED` rather than modifying
+the workspace. Migrate to a fresh preview, display/review its actions, then
+send its `plan_id` with the same session and step. Receipts live in this
+Inspector runtime only, expire after 60 seconds, have a bounded 64-entry
+store, and are consumed on attempted confirmation (including uncertainty).
+Unknown, expired, used, wrong-session/step or changed-state plans require a
+new preview; do not retry a previous id. The local API trust boundary is
+unchanged: a receipt is correlation, not user authentication.
+
+The guarded engine compares the canonical workspace, session, step,
+snapshot history, current eligible file contents/modes/absence and resolved
+target hashes under one shared workspace-operation lock in the current
+BLACKBOX process. Tracked files that cannot be safely observed (such as
+oversized or symlink targets) fail closed; paths are rechecked immediately
+before each action. This does **not** lock external editors or independent
+BLACKBOX processes, nor make a multi-file rewind a filesystem transaction.
+Pause other writers; interruption may leave some completed actions, so
+inspect the original workspace before retrying. Explicit CLI `bbox rewind`
+and its `--dry-run` option retain their existing direct operator contract;
+the plan receipt is required for the HTTP API only.
 
 The UI JavaScript refreshes state on SSE events and also polls periodically, so an inspector started
 as a separate process still reflects sessions written by another `bbox` process through SQLite.

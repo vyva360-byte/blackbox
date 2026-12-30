@@ -3,9 +3,11 @@
 //! `rust-embed`, plus the local JSON / SSE API served on the same loopback
 //! listener as the LLM proxy.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as PathParam, Query, State};
@@ -13,14 +15,14 @@ use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use bbox_core::{Approval, CoreError, Session, VERSION};
+use axum::{Extension, Json, Router};
+use bbox_core::{gen_id, Approval, CoreError, Session, VERSION};
 use bbox_policy::ApprovalDecision;
 use bbox_proxy::{proxy_router, ProxyState};
-use bbox_snapshot::{RewindReport, SessionDiff, SnapshotEngine};
+use bbox_snapshot::{RewindReport, SessionDiff, SnapshotEngine, SnapshotError};
 use futures_util::Stream;
 use rust_embed::RustEmbed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -385,30 +387,155 @@ struct RewindBody {
     dry_run: bool,
     #[serde(default)]
     step: Option<i64>,
+    #[serde(default)]
+    plan_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RewindResponse {
+    #[serde(flatten)]
+    report: RewindReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in_ms: Option<u64>,
+}
+
+const REWIND_PLAN_TTL: Duration = Duration::from_secs(60);
+const REWIND_PLAN_CAP: usize = 64;
+
+struct RewindPlan {
+    session_id: String,
+    step: Option<i64>,
+    fingerprint: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct RewindPlans {
+    plans: BTreeMap<String, RewindPlan>,
+}
+
+type SharedRewindPlans = Arc<Mutex<RewindPlans>>;
+
+impl RewindPlans {
+    fn issue(&mut self, session_id: String, step: Option<i64>, fingerprint: String) -> Result<String, ApiError> {
+        let now = Instant::now();
+        self.plans.retain(|_, plan| plan.expires_at > now);
+        if self.plans.len() >= REWIND_PLAN_CAP {
+            return Err(ApiError::conflict("REWIND_PLAN_LIMIT", "Too many rollback previews; wait for them to expire."));
+        }
+        // Local correlation id, not authentication. The local API trust
+        // boundary remains unchanged; the fingerprint never leaves the server.
+        let id = gen_id("rp");
+        if self.plans.contains_key(&id) {
+            return Err(ApiError::conflict("REWIND_PLAN_LIMIT", "Could not issue a unique rollback preview; try again."));
+        }
+        self.plans.insert(id.clone(), RewindPlan {
+            session_id, step, fingerprint, expires_at: now + REWIND_PLAN_TTL,
+        });
+        Ok(id)
+    }
+
+    fn consume(&mut self, id: &str, session_id: &str, step: Option<i64>) -> Result<RewindPlan, ApiError> {
+        let plan = self.plans.remove(id).filter(|plan| {
+            plan.expires_at > Instant::now() && plan.session_id == session_id && plan.step == step
+        });
+        plan.ok_or_else(|| ApiError::conflict("REWIND_PLAN_STALE", "Rollback preview is expired, unknown, already used or for another session/step. Create a fresh preview."))
+    }
+}
+
+#[cfg(test)]
+mod rewind_plan_tests {
+    use super::*;
+
+    #[test]
+    fn receipt_expiry_replay_and_wrong_session_are_rejected() {
+        let mut store = RewindPlans::default();
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        assert!(store.consume(&id, "s_b", None).is_err());
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), Some(3), "digest".into()).unwrap();
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        store.plans.get_mut(&id).unwrap().expires_at = Instant::now();
+        assert!(store.consume(&id, "s_a", None).is_err());
+        let id = store.issue("s_a".into(), None, "digest".into()).unwrap();
+        assert_eq!(store.consume(&id, "s_a", None).unwrap().fingerprint, "digest");
+        assert!(store.consume(&id, "s_a", None).is_err());
+    }
+
+    #[test]
+    fn bounded_store_prunes_expired_receipts_without_evicting_live_ones() {
+        let mut store = RewindPlans::default();
+        for _ in 0..REWIND_PLAN_CAP {
+            store.issue("s_a".into(), None, "digest".into()).unwrap();
+        }
+        assert!(store.issue("s_a".into(), None, "digest".into()).is_err());
+        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
+        store.plans.values_mut().next().unwrap().expires_at = Instant::now();
+        assert!(store.issue("s_a".into(), None, "digest".into()).is_ok());
+        assert_eq!(store.plans.len(), REWIND_PLAN_CAP);
+    }
+}
+
+fn rewind_error(err: SnapshotError, dry_run: bool) -> ApiError {
+    match err {
+        error @ SnapshotError::StalePlan => ApiError::conflict("REWIND_PLAN_STALE", error.to_string()),
+        error @ SnapshotError::RewindInterrupted(_) => ApiError::conflict("REWIND_INTERRUPTED", error.to_string()),
+        other => {
+            let message = if dry_run {
+                other.to_string()
+            } else {
+                format!("{other}. Inspect the original workspace before retrying; some actions may have completed.")
+            };
+            ApiError::conflict("REWIND_UNAVAILABLE", message)
+        }
+    }
 }
 
 async fn api_session_rewind(
     State(state): State<ProxyState>,
+    Extension(plans): Extension<SharedRewindPlans>,
     PathParam(id): PathParam<String>,
     body: Bytes,
-) -> Result<Json<RewindReport>, ApiError> {
+) -> Result<Json<RewindResponse>, ApiError> {
     let session = resolve_session(&state, &id)?;
-    let workspace = snapshot_preconditions(&state, &session)?;
     let request: RewindBody = parse_json_body(&body, Some(RewindBody::default()))?;
     let st = state.clone();
     let session_id = session.id.clone();
     let dry_run = request.dry_run;
     let step = request.step;
-    let joined = tokio::task::spawn_blocking(move || -> Result<RewindReport, String> {
-        let engine = SnapshotEngine::open(&st.home, &workspace, st.ledger.clone(), &session_id)
-            .map_err(|e| e.to_string())?;
-        engine.rewind(step, dry_run).map_err(|e| e.to_string())
+    // Consume before attempting the operation, including failure/uncertainty.
+    // A confirmation without a plan is no longer an implicit real rewind.
+    let plan = if dry_run {
+        if request.plan_id.is_some() {
+            return Err(ApiError::bad_request("INVALID_BODY", "A rollback preview does not take a plan_id."));
+        }
+        None
+    } else {
+        let id = request.plan_id.as_deref().ok_or_else(|| ApiError::conflict(
+            "REWIND_PLAN_REQUIRED", "Create a rollback preview with dry_run:true, then confirm with its plan_id.",
+        ))?;
+        let mut store = plans.lock().map_err(|_| ApiError::internal("Rollback preview store unavailable"))?;
+        Some(store.consume(id, &session_id, step)?)
+    };
+    let workspace = snapshot_preconditions(&state, &session)?;
+    let joined = tokio::task::spawn_blocking(move || -> Result<(RewindReport, Option<String>), SnapshotError> {
+        let engine = SnapshotEngine::open(&st.home, &workspace, st.ledger.clone(), &session_id)?;
+        match plan {
+            Some(plan) => engine.confirm_rewind(step, &plan.fingerprint, plan.expires_at).map(|report| (report, None)),
+            None => engine.preview_rewind(step).map(|(report, fingerprint)| (report, Some(fingerprint))),
+        }
     })
     .await
     .map_err(|e| ApiError::internal(format!("rewind task failed: {e}")))?;
-    let report = match joined {
-        Ok(report) => report,
-        Err(message) => return Err(ApiError::conflict("REWIND_UNAVAILABLE", message)),
+    let (report, fingerprint) = joined.map_err(|err| rewind_error(err, dry_run))?;
+    let plan_id = if let Some(fingerprint) = fingerprint {
+        let mut store = plans.lock().map_err(|_| ApiError::internal("Rollback preview store unavailable"))?;
+        Some(store.issue(report.session_id.clone(), step, fingerprint)?)
+    } else {
+        None
     };
     if !report.dry_run {
         state.publish(
@@ -424,7 +551,8 @@ async fn api_session_rewind(
             }),
         );
     }
-    Ok(Json(report))
+    let expires_in_ms = plan_id.as_ref().map(|_| REWIND_PLAN_TTL.as_millis() as u64);
+    Ok(Json(RewindResponse { report, plan_id, expires_in_ms }))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -608,6 +736,7 @@ pub fn ui_router(state: ProxyState) -> Router {
         .route("/api/approvals/{id}/decision", post(api_decide_approval))
         .route("/api/stream", get(api_stream))
         .fallback(fallback)
+        .layer(Extension(Arc::new(Mutex::new(RewindPlans::default()))))
         .with_state(state)
 }
 

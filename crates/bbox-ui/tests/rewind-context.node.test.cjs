@@ -11,7 +11,7 @@ const source = process.env.BLACKBOX_REWIND_BASELINE
 const marker="  if (document.readyState === 'loading')";
 assert.ok(source.includes(marker));
 const exposed=source.replace(marker,"  globalThis.rewindTest = {state, bind, startDryRun, confirmRewind, selectSession, renderRewindPanel};\n"+marker);
-const plan=(id,step=null)=>({session_id:id,step,dry_run:true,restored:1,recreated:0,trashed:0,unchanged:0,actions:[{action:'restore',path:'synthetic.txt'}]});
+const plan=(id,step=null)=>({session_id:id,step,dry_run:true,plan_id:"rp_000000000001",expires_in_ms:60000,restored:1,recreated:0,trashed:0,unchanged:0,actions:[{action:'restore',path:'synthetic.txt'}]});
 const result=(id,step=null)=>({...plan(id,step),dry_run:false,workspace_clean:true,duration_ms:1});
 const response=data=>({ok:true,text:async()=>JSON.stringify(data)});
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {resolve,promise};}
@@ -65,7 +65,7 @@ test('mismatched or malformed response cannot become a confirmable plan',async()
 test('exact same session and step produces one authorized POST, consumed plan',async()=>{
  const f=fixture();f.state.diffStep=7;let p=f.startDryRun();finish(f,0,plan('s_A',7));await p;
  assert.match(f.get('rewindPanel').innerHTML,/Confirm Atomic Rollback/);
- p=f.confirmRewind();await drain();assert.equal(f.writes().length,1);assert.deepEqual(f.writes()[0],{url:'/api/sessions/s_A/rewind',method:'POST',body:{dry_run:false,step:7}});
+ p=f.confirmRewind();await drain();assert.equal(f.writes().length,1);assert.deepEqual(f.writes()[0],{url:'/api/sessions/s_A/rewind',method:'POST',body:{dry_run:false,plan_id:"rp_000000000001",step:7}});
  await f.confirmRewind();assert.equal(f.writes().length,1);finish(f,1,result('s_A',7));await p;
  assert.equal(f.state.rewindPlan,null);assert.equal(f.state.rewindResult.session_id,'s_A');
  const extra=f.confirmRewind();await drain();if(f.pending.length>2)finish(f,2,result('s_A',7));await extra;assert.equal(f.writes().length,1);
@@ -88,4 +88,14 @@ test('failed or wrong-session commit result cannot be replayed or shown as succe
  finish(f,1,result('s_B'));await p;assert.equal(f.state.rewindResult,null);assert.equal(f.state.rewindPlan,null);
  const c=f.confirmRewind();await drain();if(f.pending.length>2)finish(f,2,result('s_A'));await c;
  assert.equal(f.writes().length,1);
+});
+
+
+test('old backend preview without a valid single-use receipt cannot authorize a write',async()=>{
+ for (const fields of [{plan_id:undefined},{plan_id:'rp_invalid'},{expires_in_ms:0},{expires_in_ms:60001}]) {
+  const f=fixture();const p=f.startDryRun();finish(f,0,{...plan('s_A'),...fields});await p;
+  assert.equal(f.state.rewindPlan,null);assert.doesNotMatch(f.get('rewindPanel').innerHTML,/Confirm Atomic Rollback/);
+  const c=f.confirmRewind();await drain();if(f.pending.length>1)finish(f,1,result('s_A'));await c;
+  assert.equal(f.writes().length,0);
+ }
 });
