@@ -11,6 +11,7 @@
     status: null,
     detail: null,
     sessions: [],
+    sessionsLoad: 'loading',
     allApprovals: [],
     approvalIndex: new Map(),
     knownPending: null,
@@ -386,14 +387,21 @@
     const guide = $('setupGuide');
     if (!guide) return;
     const evidence = setupEvidence(state.detail, state.viewSession);
-    const message = !evidence.loaded
-      ? 'No matching session data loaded. Connection is not verified.'
-      : 'Last loaded session: ' + fmtInt(evidence.count) + ' event(s). '
+    const emptyLedger = !state.viewSession && !state.activeSessionId &&
+      state.sessionsLoad === 'ready' && state.sessions.length === 0;
+    let message = 'No matching session data loaded. Connection is not verified.';
+    if (evidence.loaded) {
+      message = 'Last loaded session: ' + fmtInt(evidence.count) + ' event(s). '
         + (evidence.llm ? 'LLM route event observed. ' : 'LLM route not yet evidenced. ')
         + (evidence.tool ? 'MCP tool event observed.' : 'MCP tool route not yet evidenced.');
+    } else if (!state.viewSession && state.sessionsLoad === 'unavailable') {
+      message = 'Session list unavailable. Use Refresh to retry the local ledger. Connection is not verified.';
+    } else if (emptyLedger) {
+      message = 'No recorded sessions in the local ledger. Follow the connection guide to get started.';
+    }
     const status = $('setupEvidence');
     if (status.textContent !== message) status.textContent = message;
-    if (evidence.loaded && evidence.count === 0 && !state.setupGuideOffered) {
+    if ((emptyLedger || (evidence.loaded && evidence.count === 0)) && !state.setupGuideOffered) {
       state.setupGuideOffered = true;
       guide.open = true;
     }
@@ -408,21 +416,24 @@
     const empty = $('timelineEmpty');
     const detail = state.detail;
     const currentDetail = detail && detail.session && detail.session.id === state.viewSession;
-    const awaitingDetail = (!state.viewSession && !state.loadedOnce) || Boolean(state.viewSession && !currentDetail);
+    const sessionsUnavailable = !state.viewSession && state.sessionsLoad === 'unavailable';
+    const awaitingDetail = (!state.viewSession && state.sessionsLoad === 'loading') || Boolean(state.viewSession && !currentDetail);
     const events = currentDetail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
     const terms = state.timelineQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const filtered = events.filter((ev) => passesFilter(ev) && matchesTimelineQuery(ev, terms));
     renderSetupGuide();
     const count = $('timelineCount');
-    const countText = awaitingDetail
-      ? 'Waiting for session data'
-      : `Showing ${fmtInt(filtered.length)} of ${fmtInt(events.length)} events`;
+    const countText = sessionsUnavailable
+      ? 'Session list unavailable'
+      : awaitingDetail ? 'Waiting for session data'
+        : `Showing ${fmtInt(filtered.length)} of ${fmtInt(events.length)} events`;
     if (count.textContent !== countText) count.textContent = countText;
     const sig = [
       state.viewSession || '',
       state.filter,
       terms.join(' '),
       awaitingDetail,
+      sessionsUnavailable,
       events.length,
       filtered.map((e) => `${e.seq}:${e.decision}:${e.redacted_count}:${e.cost_usd}:${e.tokens_in}:${e.tokens_out}`).join(','),
       Array.from(state.expandedEvents).sort().join(','),
@@ -430,6 +441,12 @@
     if (!force && sig === state.lastTimelineSig) return;
     state.lastTimelineSig = sig;
 
+    if (sessionsUnavailable) {
+      list.innerHTML = '';
+      empty.classList.remove('hidden');
+      empty.innerHTML = '<strong>Session list unavailable.</strong>Use Refresh to retry. If this continues, check the local BLACKBOX server.';
+      return;
+    }
     if (awaitingDetail) {
       list.innerHTML = '';
       empty.classList.remove('hidden');
@@ -620,11 +637,23 @@
   function renderSessions() {
     const list = $('sessionsList');
     const sessions = state.sessions || [];
+    if (state.sessionsLoad === 'loading') {
+      list.innerHTML = '<div class="empty" role="status"><strong>Loading sessions…</strong>Waiting for the local ledger.</div>';
+      return;
+    }
+    const unavailable = state.sessionsLoad === 'unavailable';
+    if (unavailable && sessions.length === 0) {
+      list.innerHTML = '<div class="empty" role="status"><strong>Session list unavailable.</strong>Use Refresh to retry. If this continues, check the local BLACKBOX server.</div>';
+      return;
+    }
     if (sessions.length === 0) {
       list.innerHTML = '<div class="empty"><strong>No sessions in this ledger yet.</strong>Run <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or <code>bbox proxy</code> to create the first flight-recorder session.</div>';
       return;
     }
-    list.innerHTML = sessions.map((entry) => {
+    const notice = unavailable
+      ? '<div class="empty" role="status"><strong>Session list unavailable.</strong>Showing last loaded sessions. Use Refresh to retry.</div>'
+      : '';
+    list.innerHTML = notice + sessions.map((entry) => {
       const s = entry.session || {};
       const selected = s.id === state.viewSession;
       const live = s.id === state.activeSessionId;
@@ -954,9 +983,18 @@
         }
       }).catch(() => {}));
       jobs.push(api('/api/sessions').then((d) => {
-        state.sessions = (d && d.sessions) || [];
-        if (d && d.active_session_id && !state.activeSessionId) state.activeSessionId = d.active_session_id;
-      }).catch(() => {}));
+        if (!d || !Array.isArray(d.sessions) || d.sessions.some((entry) =>
+          !entry || !entry.session || typeof entry.session.id !== 'string' || !entry.session.id.trim())) {
+          throw new Error('Invalid session list.');
+        }
+        state.sessions = d.sessions;
+        state.sessionsLoad = 'ready';
+        if (typeof d.active_session_id === 'string' && d.active_session_id && !state.activeSessionId) state.activeSessionId = d.active_session_id;
+      }).catch(() => {
+        // Retain the last verified list/selection. A failed read is not an
+        // empty ledger and must not trigger first-run onboarding.
+        state.sessionsLoad = 'unavailable';
+      }));
       jobs.push(api('/api/approvals').then((d) => {
         const approvals = (d && d.approvals) || [];
         state.allApprovals = approvals;
