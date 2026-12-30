@@ -433,17 +433,24 @@ async fn diff_and_rewind_endpoints() {
         &ctx.router,
         &format!("/api/sessions/{sid}/rewind"),
         json!({"dry_run": false}),
-    ).await;
+    )
+    .await;
     assert_eq!(missing_status, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "REWIND_PLAN_REQUIRED");
-    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha changed\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("a.txt")).unwrap(),
+        "alpha changed\n"
+    );
 
     #[cfg(not(unix))]
     {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(report["error"]["code"], "REWIND_IDENTITY_UNAVAILABLE");
         assert!(ws.join("new.txt").exists());
-        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha changed\n");
+        assert_eq!(
+            fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "alpha changed\n"
+        );
         assert!(!ws.join("del.txt").exists());
     }
 
@@ -464,7 +471,10 @@ async fn diff_and_rewind_endpoints() {
         );
         assert!(!ws.join("del.txt").exists());
 
-        let plan_id = report["plan_id"].as_str().expect("server preview receipt").to_string();
+        let plan_id = report["plan_id"]
+            .as_str()
+            .expect("server preview receipt")
+            .to_string();
         assert_eq!(report["expires_in_ms"], 60_000);
 
         // Real rewind restores the baseline bit-for-bit.
@@ -506,7 +516,8 @@ async fn diff_and_rewind_endpoints() {
             &ctx.router,
             &format!("/api/sessions/{sid}/rewind"),
             json!({"dry_run": false, "plan_id": plan_id}),
-        ).await;
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
     }
@@ -556,7 +567,13 @@ async fn rewind_receipt_rejects_unreviewed_changes_and_is_single_use() {
     let ctx = setup();
     let ws = ctx.ws.path();
     fs::write(ws.join("reviewed.txt"), "baseline").unwrap();
-    let engine = SnapshotEngine::open(&ctx.state.home, ws, ctx.state.ledger.clone(), &ctx.state.session_id).unwrap();
+    let engine = SnapshotEngine::open(
+        &ctx.state.home,
+        ws,
+        ctx.state.ledger.clone(),
+        &ctx.state.session_id,
+    )
+    .unwrap();
     engine.begin_session().unwrap();
     fs::write(ws.join("reviewed.txt"), "reviewed change").unwrap();
     let uri = format!("/api/sessions/{}/rewind", ctx.state.session_id);
@@ -568,35 +585,66 @@ async fn rewind_receipt_rejects_unreviewed_changes_and_is_single_use() {
 
     fs::write(ws.join("reviewed.txt"), "unreviewed replacement").unwrap();
     fs::write(ws.join("new-after-preview.txt"), "unreviewed new").unwrap();
-    let (status, rejected) = post_json(&ctx.router, &uri, json!({"dry_run":false,"plan_id":first})).await;
+    let (status, rejected) =
+        post_json(&ctx.router, &uri, json!({"dry_run":false,"plan_id":first})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
-    assert_eq!(fs::read_to_string(ws.join("reviewed.txt")).unwrap(), "unreviewed replacement");
-    assert_eq!(fs::read_to_string(ws.join("new-after-preview.txt")).unwrap(), "unreviewed new");
+    assert_eq!(
+        fs::read_to_string(ws.join("reviewed.txt")).unwrap(),
+        "unreviewed replacement"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("new-after-preview.txt")).unwrap(),
+        "unreviewed new"
+    );
     assert!(!ctx.state.home.join("rewound").exists());
 
     let (_, preview) = post_json(&ctx.router, &uri, json!({"dry_run":true})).await;
     let wrong_step = preview["plan_id"].as_str().unwrap();
-    let (status, rejected) = post_json(&ctx.router, &uri, json!({"dry_run":false,"step":1,"plan_id":wrong_step})).await;
+    let (status, rejected) = post_json(
+        &ctx.router,
+        &uri,
+        json!({"dry_run":false,"step":1,"plan_id":wrong_step}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
-    assert_eq!(fs::read_to_string(ws.join("new-after-preview.txt")).unwrap(), "unreviewed new");
+    assert_eq!(
+        fs::read_to_string(ws.join("new-after-preview.txt")).unwrap(),
+        "unreviewed new"
+    );
 
     let (_, preview) = post_json(&ctx.router, &uri, json!({"dry_run":true})).await;
     let id = preview["plan_id"].as_str().unwrap();
     let a = post_json(&ctx.router, &uri, json!({"dry_run":false,"plan_id":id}));
     let b = post_json(&ctx.router, &uri, json!({"dry_run":false,"plan_id":id}));
-    let ((sa, ra), (sb, rb)) = tokio::join!(a,b);
+    let ((sa, ra), (sb, rb)) = tokio::join!(a, b);
     let (success, fail) = if sa == StatusCode::OK {
-        assert_eq!(sb, StatusCode::CONFLICT); (ra, rb)
+        assert_eq!(sb, StatusCode::CONFLICT);
+        (ra, rb)
     } else {
-        assert_eq!(sa, StatusCode::CONFLICT); assert_eq!(sb, StatusCode::OK); (rb, ra)
+        assert_eq!(sa, StatusCode::CONFLICT);
+        assert_eq!(sb, StatusCode::OK);
+        (rb, ra)
     };
     assert_eq!(success["workspace_clean"], true);
     assert_eq!(fail["error"]["code"], "REWIND_PLAN_STALE");
-    assert_eq!(fs::read_to_string(ws.join("reviewed.txt")).unwrap(), "baseline");
+    assert_eq!(
+        fs::read_to_string(ws.join("reviewed.txt")).unwrap(),
+        "baseline"
+    );
     assert!(!ws.join("new-after-preview.txt").exists());
-    assert_eq!(fs::read_to_string(ctx.state.home.join("rewound").join(&ctx.state.session_id).join("new-after-preview.txt")).unwrap(), "unreviewed new");
+    assert_eq!(
+        fs::read_to_string(
+            ctx.state
+                .home
+                .join("rewound")
+                .join(&ctx.state.session_id)
+                .join("new-after-preview.txt")
+        )
+        .unwrap(),
+        "unreviewed new"
+    );
 }
 
 #[cfg(unix)]
@@ -612,7 +660,8 @@ async fn rewind_receipt_rejects_same_path_new_physical_directory() {
         ws,
         ctx.state.ledger.clone(),
         &ctx.state.session_id,
-    ).unwrap();
+    )
+    .unwrap();
     engine.begin_session().unwrap();
     fs::write(ws.join("file.txt"), "reviewed change").unwrap();
     let uri = format!("/api/sessions/{}/rewind", ctx.state.session_id);
@@ -638,11 +687,18 @@ async fn rewind_receipt_rejects_same_path_new_physical_directory() {
         &ctx.router,
         &uri,
         json!({"dry_run":false,"plan_id":plan_id}),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
-    assert_eq!(fs::read_to_string(ws.join("file.txt")).unwrap(), "reviewed change");
-    assert_eq!(fs::read_to_string(original.join("file.txt")).unwrap(), "reviewed change");
+    assert_eq!(
+        fs::read_to_string(ws.join("file.txt")).unwrap(),
+        "reviewed change"
+    );
+    assert_eq!(
+        fs::read_to_string(original.join("file.txt")).unwrap(),
+        "reviewed change"
+    );
     assert!(!ctx.state.home.join("rewound").exists());
 }
 

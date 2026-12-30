@@ -34,9 +34,15 @@ fn guarded_plan_rejects_replacement_addition_and_deletion() {
     write_file(env.ws.path(), "reviewed.txt", "unreviewed replacement");
     write_file(env.ws.path(), "added.txt", "unreviewed new");
     fs::remove_file(env.ws.path().join("other.txt")).unwrap();
-    let err = env.engine().confirm_rewind(None, &proof, deadline()).unwrap_err();
+    let err = env
+        .engine()
+        .confirm_rewind(None, &proof, deadline())
+        .unwrap_err();
     assert!(matches!(err, SnapshotError::StalePlan));
-    assert_eq!(read_file(env.ws.path(), "reviewed.txt"), "unreviewed replacement");
+    assert_eq!(
+        read_file(env.ws.path(), "reviewed.txt"),
+        "unreviewed replacement"
+    );
     assert_eq!(read_file(env.ws.path(), "added.txt"), "unreviewed new");
     assert!(!env.ws.path().join("other.txt").exists());
     assert!(!env.home.path().join("rewound").exists());
@@ -89,7 +95,10 @@ fn expired_engine_receipt_and_tracked_oversize_fail_closed() {
         engine.preview_rewind(None),
         Err(SnapshotError::StalePlan)
     ));
-    assert_eq!(read_file(env.ws.path(), "file.txt"), "too large to fingerprint");
+    assert_eq!(
+        read_file(env.ws.path(), "file.txt"),
+        "too large to fingerprint"
+    );
     // Explicit direct CLI engine path retains oversized restore semantics.
     assert!(engine.rewind(None, false).unwrap().workspace_clean);
     assert_eq!(read_file(env.ws.path(), "file.txt"), "old");
@@ -124,10 +133,12 @@ fn mode_drift_and_symlink_target_do_not_authorize_overwrite() {
         engine.confirm_rewind(None, &proof, deadline()),
         Err(SnapshotError::StalePlan)
     ));
-    assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_to_string(outside_file).unwrap(), "untouched");
 }
-
 
 #[cfg(unix)]
 #[test]
@@ -141,8 +152,12 @@ fn proof_from_another_canonical_workspace_cannot_commit() {
     let other = tempfile::tempdir().unwrap();
     write_file(other.path(), "file.txt", "reviewed");
     let other_engine = bbox_snapshot::SnapshotEngine::open(
-        env.home.path(), other.path(), env.ledger.clone(), &env.session_id,
-    ).unwrap();
+        env.home.path(),
+        other.path(),
+        env.ledger.clone(),
+        &env.session_id,
+    )
+    .unwrap();
     assert!(matches!(
         other_engine.confirm_rewind(None, &proof, deadline()),
         Err(SnapshotError::StalePlan)
@@ -163,7 +178,11 @@ fn later_corrupt_target_blob_is_rejected_before_first_write() {
     write_file(env.ws.path(), "a.txt", "new a");
     write_file(env.ws.path(), "z.txt", "new z");
     let (_, proof) = engine.preview_rewind(None).unwrap();
-    fs::write(bbox_snapshot::scan::blob_path(env.home.path(), &target), "corrupt").unwrap();
+    fs::write(
+        bbox_snapshot::scan::blob_path(env.home.path(), &target),
+        "corrupt",
+    )
+    .unwrap();
     assert!(engine.confirm_rewind(None, &proof, deadline()).is_err());
     assert_eq!(read_file(env.ws.path(), "a.txt"), "new a");
     assert_eq!(read_file(env.ws.path(), "z.txt"), "new z");
@@ -190,7 +209,10 @@ fn same_path_replacement_with_identical_files_rejects_old_preview() {
     fs::copy(original.join("file.txt"), ws.join("file.txt")).unwrap();
     assert_eq!(fs::canonicalize(ws).unwrap(), canonical);
     let replacement = fs::metadata(ws).unwrap();
-    assert_ne!((physical.dev(), physical.ino()), (replacement.dev(), replacement.ino()));
+    assert_ne!(
+        (physical.dev(), physical.ino()),
+        (replacement.dev(), replacement.ino())
+    );
     assert_eq!(
         fs::metadata(original.join("file.txt")).unwrap().mode(),
         fs::metadata(ws.join("file.txt")).unwrap().mode()
@@ -253,7 +275,11 @@ fn unsupported_guarded_identity_never_falls_back_to_direct_rewind() {
         Err(SnapshotError::RewindIdentityUnavailable)
     ));
     assert!(matches!(
-        engine.confirm_rewind(None, "untrusted", Instant::now() + std::time::Duration::from_secs(60)),
+        engine.confirm_rewind(
+            None,
+            "untrusted",
+            Instant::now() + std::time::Duration::from_secs(60)
+        ),
         Err(SnapshotError::RewindIdentityUnavailable)
     ));
     assert_eq!(read_file(env.ws.path(), "file.txt"), "new");

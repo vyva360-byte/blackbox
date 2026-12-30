@@ -777,12 +777,17 @@ impl SnapshotEngine {
     /// The receipt owner must keep the fingerprint server-side, never trust one
     /// supplied by a client. The snapshot/target identity is checked again
     /// under the same workspace operation lock before any rewind writes.
-    pub fn preview_rewind(&self, step: Option<i64>) -> Result<(RewindReport, String), SnapshotError> {
-        let _guard = self.op_lock.lock()
+    pub fn preview_rewind(
+        &self,
+        step: Option<i64>,
+    ) -> Result<(RewindReport, String), SnapshotError> {
+        let _guard = self
+            .op_lock
+            .lock()
             .map_err(|_| SnapshotError::Lock("workspace operation lock poisoned".into()))?;
         let (report, fingerprint) = self.rewind_locked(step, true, true, None, None)?;
-        let fingerprint = fingerprint
-            .ok_or_else(|| SnapshotError::Invalid("missing guarded plan".into()))?;
+        let fingerprint =
+            fingerprint.ok_or_else(|| SnapshotError::Invalid("missing guarded plan".into()))?;
         Ok((report, fingerprint))
     }
 
@@ -795,7 +800,9 @@ impl SnapshotEngine {
         fingerprint: &str,
         expires_at: Instant,
     ) -> Result<RewindReport, SnapshotError> {
-        let _guard = self.op_lock.lock()
+        let _guard = self
+            .op_lock
+            .lock()
             .map_err(|_| SnapshotError::Lock("workspace operation lock poisoned".into()))?;
         self.rewind_locked(step, false, true, Some(fingerprint), Some(expires_at))
             .map(|(report, _)| report)
@@ -806,9 +813,7 @@ impl SnapshotEngine {
             .physical_workspace_identity
             .ok_or(SnapshotError::RewindIdentityUnavailable)?;
         let canonical = fs::canonicalize(&self.workspace_root)?;
-        if canonical != self.workspace_identity
-            || directory_identity(&canonical)? != physical
-        {
+        if canonical != self.workspace_identity || directory_identity(&canonical)? != physical {
             return Err(SnapshotError::StalePlan);
         }
         Ok(())
