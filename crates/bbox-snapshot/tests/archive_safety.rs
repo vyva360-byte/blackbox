@@ -15,7 +15,14 @@ fn deadline() -> Instant {
 
 #[test]
 fn invalid_archive_objects_preflight_before_any_workspace_write() {
-    for invalid in ["root", "session", "nested", "file-prefix", "leaf", "dangling"] {
+    for invalid in [
+        "root",
+        "session",
+        "nested",
+        "file-prefix",
+        "leaf",
+        "dangling",
+    ] {
         let env = TestEnv::new();
         let sentinel = tempfile::tempdir().unwrap();
         write_file(sentinel.path(), "sentinel.txt", "keep sentinel");
@@ -56,12 +63,21 @@ fn invalid_archive_objects_preflight_before_any_workspace_write() {
             }
             _ => unreachable!(),
         }
-        assert!(engine.confirm_rewind(None, &proof, deadline()).is_err(), "{invalid}");
+        assert!(
+            engine.confirm_rewind(None, &proof, deadline()).is_err(),
+            "{invalid}"
+        );
         assert!(engine.rewind(None, true).is_err(), "{invalid}");
         assert!(engine.rewind(None, false).is_err(), "{invalid}");
         assert_eq!(fs::read(env.ws.path().join("a.txt")).unwrap(), b"changed");
-        assert_eq!(fs::read(env.ws.path().join("nested/new.txt")).unwrap(), b"new");
-        assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(), b"keep sentinel");
+        assert_eq!(
+            fs::read(env.ws.path().join("nested/new.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"keep sentinel"
+        );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
         match invalid {
             "root" => assert_eq!(fs::read_link(root).unwrap(), outside),
@@ -97,9 +113,17 @@ fn archive_collision_after_preview_requires_fresh_receipt() {
     assert!(!engine.rewound_dir().join("new.txt.1").exists());
 
     let (_, fresh) = engine.preview_rewind(None).unwrap();
-    assert!(engine.confirm_rewind(None, &fresh, deadline()).unwrap().workspace_clean);
+    assert!(
+        engine
+            .confirm_rewind(None, &fresh, deadline())
+            .unwrap()
+            .workspace_clean
+    );
     assert_eq!(fs::read(&old).unwrap(), b"prior");
-    assert_eq!(fs::read(engine.rewound_dir().join("new.txt.1")).unwrap(), b"new");
+    assert_eq!(
+        fs::read(engine.rewound_dir().join("new.txt.1")).unwrap(),
+        b"new"
+    );
     assert_eq!(fs::read(env.ws.path().join("a.txt")).unwrap(), b"baseline");
 }
 
@@ -137,8 +161,22 @@ fn planned_suffix_does_not_collide_with_another_planned_directory() {
     fs::create_dir_all(engine.rewound_dir()).unwrap();
     fs::write(engine.rewound_dir().join("new.txt"), b"prior").unwrap();
     let (_, proof) = engine.preview_rewind(None).unwrap();
-    assert!(engine.confirm_rewind(None, &proof, deadline()).unwrap().workspace_clean);
-    assert_eq!(fs::read(engine.rewound_dir().join("new.txt")).unwrap(), b"prior");
-    assert_eq!(fs::read(engine.rewound_dir().join("new.txt.2")).unwrap(), b"new");
-    assert_eq!(fs::read(engine.rewound_dir().join("new.txt.1/child.txt")).unwrap(), b"child");
+    assert!(
+        engine
+            .confirm_rewind(None, &proof, deadline())
+            .unwrap()
+            .workspace_clean
+    );
+    assert_eq!(
+        fs::read(engine.rewound_dir().join("new.txt")).unwrap(),
+        b"prior"
+    );
+    assert_eq!(
+        fs::read(engine.rewound_dir().join("new.txt.2")).unwrap(),
+        b"new"
+    );
+    assert_eq!(
+        fs::read(engine.rewound_dir().join("new.txt.1/child.txt")).unwrap(),
+        b"child"
+    );
 }

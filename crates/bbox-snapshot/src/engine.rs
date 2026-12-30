@@ -49,7 +49,9 @@ fn archive_dirs(path: &Path, create: bool) -> Result<(), SnapshotError> {
     let mut current = PathBuf::new();
     for part in absolute.components() {
         match part {
-            Component::ParentDir => return Err(SnapshotError::Invalid("unsafe archive path".into())),
+            Component::ParentDir => {
+                return Err(SnapshotError::Invalid("unsafe archive path".into()))
+            }
             Component::CurDir => continue,
             Component::Prefix(_) => {
                 current.push(part);
@@ -59,7 +61,11 @@ fn archive_dirs(path: &Path, create: bool) -> Result<(), SnapshotError> {
         }
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.is_dir() && !archive_link(&meta) => {}
-            Ok(_) => return Err(SnapshotError::Invalid("archive prefix is not a real directory".into())),
+            Ok(_) => {
+                return Err(SnapshotError::Invalid(
+                    "archive prefix is not a real directory".into(),
+                ))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if !create {
                     return Ok(());
@@ -71,7 +77,9 @@ fn archive_dirs(path: &Path, create: bool) -> Result<(), SnapshotError> {
                 }
                 let meta = fs::symlink_metadata(&current)?;
                 if !meta.is_dir() || archive_link(&meta) {
-                    return Err(SnapshotError::Invalid("archive prefix is not a real directory".into()));
+                    return Err(SnapshotError::Invalid(
+                        "archive prefix is not a real directory".into(),
+                    ));
                 }
             }
             Err(err) => return Err(err.into()),
@@ -85,16 +93,15 @@ fn archive_dirs(path: &Path, create: bool) -> Result<(), SnapshotError> {
 fn archive_occupied(path: &Path) -> Result<bool, SnapshotError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !archive_link(&meta) => Ok(true),
-        Ok(_) => Err(SnapshotError::Invalid("archive destination is not a regular file".into())),
+        Ok(_) => Err(SnapshotError::Invalid(
+            "archive destination is not a regular file".into(),
+        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
     }
 }
 
-fn check_rewind_deadline(
-    expires_at: Option<Instant>,
-    now: Instant,
-) -> Result<(), SnapshotError> {
+fn check_rewind_deadline(expires_at: Option<Instant>, now: Instant) -> Result<(), SnapshotError> {
     if expires_at.is_some_and(|deadline| now >= deadline) {
         return Err(SnapshotError::StalePlan);
     }
@@ -1034,9 +1041,9 @@ impl SnapshotEngine {
         // before the first planned mutation (the guarded fingerprint can take
         // time). A late invalid destination must not permit earlier restores.
         for (rel, dest) in &archives {
-            let parent = dest.parent().ok_or_else(|| {
-                SnapshotError::Invalid("missing archive parent".into())
-            })?;
+            let parent = dest
+                .parent()
+                .ok_or_else(|| SnapshotError::Invalid("missing archive parent".into()))?;
             archive_dirs(parent, false)?;
             if archive_occupied(dest)? {
                 return Err(SnapshotError::StalePlan);
@@ -1155,9 +1162,9 @@ impl SnapshotEngine {
                 }
                 (TargetState::Absent, Some(cur)) => {
                     if !dry_run {
-                        let dest = archives.get(&path).ok_or_else(|| {
-                            SnapshotError::Invalid("missing archive plan".into())
-                        })?;
+                        let dest = archives
+                            .get(&path)
+                            .ok_or_else(|| SnapshotError::Invalid("missing archive plan".into()))?;
                         if let Err(error) = self.trash_file(&path, dest, cur, guarded) {
                             if report.restored + report.recreated + report.trashed > 0 {
                                 return Err(SnapshotError::RewindInterrupted(error.to_string()));
@@ -1257,12 +1264,14 @@ impl SnapshotEngine {
                 continue;
             }
             if root.starts_with(&self.workspace_identity) {
-                return Err(SnapshotError::Invalid("archive must be outside the workspace".into()));
+                return Err(SnapshotError::Invalid(
+                    "archive must be outside the workspace".into(),
+                ));
             }
             let path = root.join(rel_to_pathbuf(rel)?);
-            let parent = path.parent().ok_or_else(|| {
-                SnapshotError::Invalid("missing archive parent".into())
-            })?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| SnapshotError::Invalid("missing archive parent".into()))?;
             archive_dirs(parent, false)?;
             parents.extend(parent.ancestors().map(Path::to_path_buf));
         }
@@ -1271,9 +1280,9 @@ impl SnapshotEngine {
                 continue;
             }
             let path = root.join(rel_to_pathbuf(rel)?);
-            let base = path.file_name().ok_or_else(|| {
-                SnapshotError::Invalid("missing archive file name".into())
-            })?;
+            let base = path
+                .file_name()
+                .ok_or_else(|| SnapshotError::Invalid("missing archive file name".into()))?;
             let mut dest = None;
             for n in 0..=10_000 {
                 let candidate = if n == 0 {
@@ -1293,24 +1302,27 @@ impl SnapshotEngine {
                     break;
                 }
             }
-            let dest = dest.ok_or_else(|| SnapshotError::Lock(
-                "too many archived copies already exist".into()
-            ))?;
+            let dest = dest.ok_or_else(|| {
+                SnapshotError::Lock("too many archived copies already exist".into())
+            })?;
             files.insert(dest.clone());
             result.insert(rel.clone(), dest);
         }
         Ok(result)
     }
 
-    fn archive_source_matches(
-        &self,
-        src: &Path,
-        cur: &ScannedFile,
-    ) -> Result<(), SnapshotError> {
-        archive_dirs(src.parent().ok_or_else(|| SnapshotError::Invalid("missing source parent".into()))?, false)?;
+    fn archive_source_matches(&self, src: &Path, cur: &ScannedFile) -> Result<(), SnapshotError> {
+        archive_dirs(
+            src.parent()
+                .ok_or_else(|| SnapshotError::Invalid("missing source parent".into()))?,
+            false,
+        )?;
         let meta = fs::symlink_metadata(src)?;
-        if archive_link(&meta) || !meta.is_file() || meta.len() != cur.size
-            || file_mode(&meta) != cur.mode || sha256_file(src)? != cur.sha256
+        if archive_link(&meta)
+            || !meta.is_file()
+            || meta.len() != cur.size
+            || file_mode(&meta) != cur.mode
+            || sha256_file(src)? != cur.sha256
         {
             return Err(SnapshotError::StalePlan);
         }
@@ -1326,7 +1338,9 @@ impl SnapshotEngine {
     ) -> Result<PathBuf, SnapshotError> {
         let src = self.workspace_identity.join(rel_to_pathbuf(rel)?);
         self.archive_source_matches(&src, cur)?;
-        let parent = dest.parent().ok_or_else(|| SnapshotError::Invalid("missing archive parent".into()))?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| SnapshotError::Invalid("missing archive parent".into()))?;
         archive_dirs(parent, true)?;
         if archive_occupied(dest)? {
             return Err(SnapshotError::StalePlan);
@@ -1363,8 +1377,11 @@ impl SnapshotEngine {
                     self.archive_source_matches(&src, cur)?;
                     archive_dirs(parent, false)?;
                     let meta = fs::symlink_metadata(&tmp)?;
-                    if archive_link(&meta) || !meta.is_file() || meta.len() != cur.size
-                        || sha256_file(&tmp)? != cur.sha256 || archive_occupied(dest)?
+                    if archive_link(&meta)
+                        || !meta.is_file()
+                        || meta.len() != cur.size
+                        || sha256_file(&tmp)? != cur.sha256
+                        || archive_occupied(dest)?
                     {
                         return Err(SnapshotError::StalePlan);
                     }
@@ -1377,8 +1394,12 @@ impl SnapshotEngine {
                 #[cfg(unix)]
                 let owned = {
                     use std::os::unix::fs::MetadataExt;
-                    out.metadata().ok().zip(fs::symlink_metadata(&tmp).ok())
-                        .is_some_and(|(a, b)| !archive_link(&b) && a.dev() == b.dev() && a.ino() == b.ino())
+                    out.metadata()
+                        .ok()
+                        .zip(fs::symlink_metadata(&tmp).ok())
+                        .is_some_and(|(a, b)| {
+                            !archive_link(&b) && a.dev() == b.dev() && a.ino() == b.ino()
+                        })
                 };
                 #[cfg(not(unix))]
                 let owned = staged.is_ok();
@@ -1392,8 +1413,11 @@ impl SnapshotEngine {
         }
         archive_dirs(parent, false)?;
         let saved = fs::symlink_metadata(dest)?;
-        if archive_link(&saved) || !saved.is_file() || saved.len() != cur.size
-            || file_mode(&saved) != cur.mode || sha256_file(dest)? != cur.sha256
+        if archive_link(&saved)
+            || !saved.is_file()
+            || saved.len() != cur.size
+            || file_mode(&saved) != cur.mode
+            || sha256_file(dest)? != cur.sha256
         {
             return Err(SnapshotError::StalePlan);
         }
@@ -1497,8 +1521,7 @@ mod archive_tests {
                 Some(now_ms()),
             )
             .unwrap();
-        let engine =
-            SnapshotEngine::open(home.path(), workspace.path(), ledger, session).unwrap();
+        let engine = SnapshotEngine::open(home.path(), workspace.path(), ledger, session).unwrap();
         engine.begin_session().unwrap();
         fs::write(workspace.path().join("new.txt"), b"new").unwrap();
         let _guard = engine.lock_op();
