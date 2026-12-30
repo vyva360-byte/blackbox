@@ -43,7 +43,7 @@ function fixture() {
   const {state,refreshAll,renderTimeline,renderSessions,bind}=ctx.sessionTest;
   get('setupHarness').value='opencode';bind();
   return {state,get,calls,refreshAll,renderTimeline,renderSessions,
-    sessions(value){sessions=value;},status(value){status=value;}};
+    sessions(value){sessions=value;},status(value){status=value;},detailEvents(value){detail.events=value;}};
 }
 const entry = {session:{id:'synthetic-1',status:'completed',harness:'fixture'},events_count:1};
 const checks = f => {
@@ -103,4 +103,32 @@ test('selected session route evidence continues to refer to exact selected detai
   assert.equal(f.get('timelineCount').textContent,'Showing 1 of 1 events');
   assert.match(f.get('sessionsList').innerHTML,/last loaded/i);
   assert.ok(f.calls.every(([,method])=>method==='GET'));
+});
+
+
+test('historical zero-event detail never auto-opens onboarding when session list fails',async()=>{
+  for (const failure of [{error:true},{status:503,body:{error:{message:'fixture unavailable'}}}]) {
+    const f=fixture();
+    f.state.viewSession='synthetic-1';f.state.activeSessionId='synthetic-live';
+    f.detailEvents([]);f.sessions(failure);
+    await f.refreshAll(false,true);
+    assert.equal(f.state.viewSession,'synthetic-1');
+    assert.equal(f.get('timelineCount').textContent,'Showing 0 of 0 events');
+    assert.match(f.get('setupEvidence').textContent,/Last loaded session: 0 event/);
+    assert.match(f.get('sessionsList').innerHTML,/Session list unavailable/);
+    assert.equal(f.get('setupGuide').open,false);
+    assert.equal(f.state.setupGuideOffered,false);
+    f.sessions({status:200,body:{sessions:[entry],active_session_id:'synthetic-live'}});
+    await f.refreshAll(false,false);
+    assert.equal(f.get('setupGuide').open,false);
+  }
+});
+test('sole active zero-event session may offer first-run only after successful list read',async()=>{
+  const f=fixture();f.status({status:200,body:{session_id:'synthetic-1'}});
+  f.detailEvents([]);f.sessions({error:true});
+  await f.refreshAll(false,true);assert.equal(f.get('setupGuide').open,false);
+  f.sessions({status:200,body:{sessions:[{...entry,events_count:0}],active_session_id:'synthetic-1'}});
+  await f.refreshAll(false,false);assert.equal(f.get('setupGuide').open,true);
+  f.get('setupGuide').open=false;await f.refreshAll(false,false);
+  assert.equal(f.get('setupGuide').open,false);
 });

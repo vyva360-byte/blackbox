@@ -12,6 +12,7 @@
     detail: null,
     sessions: [],
     sessionsLoad: 'loading',
+    sessionsActiveId: null,
     allApprovals: [],
     approvalIndex: new Map(),
     knownPending: null,
@@ -387,8 +388,15 @@
     const guide = $('setupGuide');
     if (!guide) return;
     const evidence = setupEvidence(state.detail, state.viewSession);
-    const emptyLedger = !state.viewSession && !state.activeSessionId &&
+    const emptyLedger = !state.viewSession && !state.activeSessionId && !state.sessionsActiveId &&
       state.sessionsLoad === 'ready' && state.sessions.length === 0;
+    // A new standalone Inspector may already have its single active session.
+    // Offer onboarding only when the current successful list and matching
+    // detail both confirm it is empty; historical or stale rows never qualify.
+    const firstActiveEmpty = state.sessionsLoad === 'ready' && state.viewSession &&
+      state.viewSession === state.activeSessionId && state.viewSession === state.sessionsActiveId &&
+      state.sessions.length === 1 && state.sessions[0].session.id === state.viewSession &&
+      state.sessions[0].events_count === 0 && evidence.loaded && evidence.count === 0;
     let message = 'No matching session data loaded. Connection is not verified.';
     if (evidence.loaded) {
       message = 'Last loaded session: ' + fmtInt(evidence.count) + ' event(s). '
@@ -401,7 +409,7 @@
     }
     const status = $('setupEvidence');
     if (status.textContent !== message) status.textContent = message;
-    if ((emptyLedger || (evidence.loaded && evidence.count === 0)) && !state.setupGuideOffered) {
+    if ((emptyLedger || firstActiveEmpty) && !state.setupGuideOffered) {
       state.setupGuideOffered = true;
       guide.open = true;
     }
@@ -989,7 +997,9 @@
         }
         state.sessions = d.sessions;
         state.sessionsLoad = 'ready';
-        if (typeof d.active_session_id === 'string' && d.active_session_id && !state.activeSessionId) state.activeSessionId = d.active_session_id;
+        state.sessionsActiveId = typeof d.active_session_id === 'string' && d.active_session_id
+          ? d.active_session_id : null;
+        if (state.sessionsActiveId && !state.activeSessionId) state.activeSessionId = state.sessionsActiveId;
       }).catch(() => {
         // Retain the last verified list/selection. A failed read is not an
         // empty ledger and must not trigger first-run onboarding.
