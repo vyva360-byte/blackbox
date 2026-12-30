@@ -310,12 +310,14 @@ wins. With the variables unset, the OSS binary makes no cloud calls at all.
 
 ### 6.2 Windows NTFS hardening
 
-Filesystem mutations go through a retry-with-exponential-backoff helper (5 attempts, ~40 ms →
+Restore operations go through a retry-with-exponential-backoff helper (5 attempts, ~40 ms →
 640 ms on transient lock/permission/busy errors). On Windows this covers sharing violations
 (`ERROR_SHARING_VIOLATION` 32, `ERROR_LOCK_VIOLATION` 33, `ERROR_ACCESS_DENIED` 5) that occur when
 an editor, language server or indexer briefly holds a file open. If all attempts fail, the error
 names the path and explains that another process holds a lock. `scripts/test-rewind-ntfs.ps1`
 exercises create + modify + delete + rewind in a temp workspace.
+Archive publication/removal instead fails on an I/O error rather than silently
+retrying a path operation after its validation.
 
 ## 7. Local Web Inspector and API (`bbox-ui`)
 
@@ -369,9 +371,19 @@ Pause other writers; interruption may leave some completed actions, so
 inspect the original workspace before retrying. Device/inode numbers are
 filesystem identities, not durable authentication or a lease; inode reuse
 after deletion and noncooperating rename races are not claimed prevented.
-The existing recoverable archive implementation also assumes a trusted
-BLACKBOX home directory (including its descendants). Archive destination
-no-follow hardening is a separate required defect, not addressed here. Explicit
+Archive destination preflight checks each intended directory prefix (including
+BLACKBOX home), refuses symlinks/reparse points and non-directory objects,
+and plans a fresh destination before any workspace write. Existing regular
+archive copies keep their suffix behavior. The guarded receipt binds the
+chosen archive destinations; later collisions require a fresh preview.
+An in-process archive lock covers cooperating engines, including distinct
+workspaces. Archive publication uses create-only links, with create-new
+staging for cross-device copies; source removal follows successful publication
+and content checks. Unsupported hard-link filesystems fail closed. Failed
+operations may retain a copy or scratch file; inspect both locations before
+retrying. These are path-based checks, not directory-handle confinement:
+noncooperating prefix replacements between checks and operations remain a
+race. Keep BLACKBOX home trusted and pause other writers. Explicit
 CLI `bbox rewind` and its `--dry-run` option retain their existing operator contract;
 the plan receipt is required for the HTTP API only.
 

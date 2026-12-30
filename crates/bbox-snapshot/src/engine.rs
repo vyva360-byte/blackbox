@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,75 @@ use crate::scan::{
 use crate::types::{
     BaselineReport, DiffStats, RefreshReport, RewindAction, RewindReport, SessionDiff,
 };
+
+// Acquired after the workspace operation lock; no code acquires these in
+// reverse order. Also serializes archives shared by different workspaces.
+static ARCHIVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn archive_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Do not traverse NTFS junctions or other reparse points either.
+        meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+// Check every component, including BBOX_HOME itself. Create one component at
+// a time only after checking its parent. No path-based check can prevent a
+// noncooperating process from swapping a prefix between checks and an I/O.
+// Callers hold ARCHIVE_LOCK and recheck immediately before publication.
+fn archive_dirs(path: &Path, create: bool) -> Result<(), SnapshotError> {
+    use std::path::Component;
+    let absolute = std::path::absolute(path)?;
+    let mut current = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => return Err(SnapshotError::Invalid("unsafe archive path".into())),
+            Component::CurDir => continue,
+            Component::Prefix(_) => {
+                current.push(part);
+                continue;
+            }
+            _ => current.push(part),
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !archive_link(&meta) => {}
+            Ok(_) => return Err(SnapshotError::Invalid("archive prefix is not a real directory".into())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err.into()),
+                }
+                let meta = fs::symlink_metadata(&current)?;
+                if !meta.is_dir() || archive_link(&meta) {
+                    return Err(SnapshotError::Invalid("archive prefix is not a real directory".into()));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+// Only regular prior archive files may participate in suffix selection.
+// A dangling symlink is an existing object, never a vacant destination.
+fn archive_occupied(path: &Path) -> Result<bool, SnapshotError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !archive_link(&meta) => Ok(true),
+        Ok(_) => Err(SnapshotError::Invalid("archive destination is not a regular file".into())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 enum TargetState {
@@ -871,6 +940,7 @@ impl SnapshotEngine {
         step: Option<i64>,
         scan: &ScanResult,
         targets: &BTreeMap<String, TargetState>,
+        archives: &BTreeMap<String, PathBuf>,
     ) -> Result<String, SnapshotError> {
         self.guard_workspace()?;
         let mut paths: BTreeSet<String> = targets.keys().cloned().collect();
@@ -909,6 +979,7 @@ impl SnapshotEngine {
             current,
             &scan.skipped_large_paths,
             versions,
+            archives,
         ))
         .map_err(bbox_core::CoreError::from)?;
         self.guard_workspace()?;
@@ -932,8 +1003,12 @@ impl SnapshotEngine {
         }
         let (_report, scan) = self.refresh_locked()?;
         let targets = self.resolve_targets(step)?;
+        let _archive_guard = ARCHIVE_LOCK
+            .lock()
+            .map_err(|_| SnapshotError::Lock("archive operation lock poisoned".into()))?;
+        let archives = self.plan_archives(&scan, &targets)?;
         let fingerprint = if guarded {
-            Some(self.guarded_fingerprint(step, &scan, &targets)?)
+            Some(self.guarded_fingerprint(step, &scan, &targets, &archives)?)
         } else {
             None
         };
@@ -943,6 +1018,22 @@ impl SnapshotEngine {
             {
                 return Err(SnapshotError::StalePlan);
             }
+        }
+
+        // Repeat the complete read-only destination and source check just
+        // before the first planned mutation (the guarded fingerprint can take
+        // time). A late invalid destination must not permit earlier restores.
+        for (rel, dest) in &archives {
+            let parent = dest.parent().ok_or_else(|| {
+                SnapshotError::Invalid("missing archive parent".into())
+            })?;
+            archive_dirs(parent, false)?;
+            if archive_occupied(dest)? {
+                return Err(SnapshotError::StalePlan);
+            }
+            let cur = scan.files.get(rel).ok_or(SnapshotError::StalePlan)?;
+            let src = self.workspace_identity.join(rel_to_pathbuf(rel)?);
+            self.archive_source_matches(&src, cur)?;
         }
 
         let mut report = RewindReport {
@@ -1043,9 +1134,17 @@ impl SnapshotEngine {
                         },
                     });
                 }
-                (TargetState::Absent, Some(_cur)) => {
+                (TargetState::Absent, Some(cur)) => {
                     if !dry_run {
-                        self.trash_file(&path)?;
+                        let dest = archives.get(&path).ok_or_else(|| {
+                            SnapshotError::Invalid("missing archive plan".into())
+                        })?;
+                        if let Err(error) = self.trash_file(&path, dest, cur, guarded) {
+                            if report.restored + report.recreated + report.trashed > 0 {
+                                return Err(SnapshotError::RewindInterrupted(error.to_string()));
+                            }
+                            return Err(error);
+                        }
                     }
                     report.trashed += 1;
                     report.actions.push(RewindAction {
@@ -1118,59 +1217,177 @@ impl SnapshotEngine {
         Ok(())
     }
 
-    fn trash_file(&self, rel: &str) -> Result<PathBuf, SnapshotError> {
-        let src = self.workspace_path(rel)?;
-        let rel_pb = rel_to_pathbuf(rel)?;
-        let trash_root = self.rewound_dir();
-        let mut dest = trash_root.join(&rel_pb);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+    // All destinations are selected before the first workspace write.
+    // Reserve planned names so suffixes cannot collide with other planned
+    // files or directory prefixes. No directories are created during preview.
+    fn plan_archives(
+        &self,
+        scan: &ScanResult,
+        targets: &BTreeMap<String, TargetState>,
+    ) -> Result<BTreeMap<String, PathBuf>, SnapshotError> {
+        let mut result = BTreeMap::new();
+        let mut files = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        let session = rel_to_pathbuf(&self.session_id)?;
+        if session.components().count() != 1 {
+            return Err(SnapshotError::Invalid("unsafe archive session".into()));
         }
-        if dest.exists() {
-            let base = dest
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".to_string());
-            let mut n = 1u32;
-            loop {
-                let candidate = dest.with_file_name(format!("{base}.{n}"));
-                if !candidate.exists() {
-                    dest = candidate;
+        let root = std::path::absolute(self.rewound_dir())?;
+        for rel in scan.files.keys() {
+            if matches!(targets.get(rel), Some(TargetState::Present { .. })) {
+                continue;
+            }
+            if root.starts_with(&self.workspace_identity) {
+                return Err(SnapshotError::Invalid("archive must be outside the workspace".into()));
+            }
+            let path = root.join(rel_to_pathbuf(rel)?);
+            let parent = path.parent().ok_or_else(|| {
+                SnapshotError::Invalid("missing archive parent".into())
+            })?;
+            archive_dirs(parent, false)?;
+            parents.extend(parent.ancestors().map(Path::to_path_buf));
+        }
+        for rel in scan.files.keys() {
+            if matches!(targets.get(rel), Some(TargetState::Present { .. })) {
+                continue;
+            }
+            let path = root.join(rel_to_pathbuf(rel)?);
+            let base = path.file_name().ok_or_else(|| {
+                SnapshotError::Invalid("missing archive file name".into())
+            })?;
+            let mut dest = None;
+            for n in 0..=10_000 {
+                let candidate = if n == 0 {
+                    path.clone()
+                } else {
+                    let mut name = base.to_os_string();
+                    name.push(format!(".{n}"));
+                    path.with_file_name(name)
+                };
+                // The leaf may already be a real directory needed by another
+                // action: reserve that name, but never traverse it as a file.
+                if parents.contains(&candidate) || files.contains(&candidate) {
+                    continue;
+                }
+                if !archive_occupied(&candidate)? {
+                    dest = Some(candidate);
                     break;
                 }
-                n += 1;
-                if n > 10_000 {
-                    return Err(SnapshotError::Lock(format!(
-                        "too many trashed copies already exist for {rel}"
-                    )));
-                }
             }
+            let dest = dest.ok_or_else(|| SnapshotError::Lock(
+                "too many archived copies already exist".into()
+            ))?;
+            files.insert(dest.clone());
+            result.insert(rel.clone(), dest);
         }
+        Ok(result)
+    }
 
-        let rename_result = retry_io(|| fs::rename(&src, &dest), DEFAULT_FS_ATTEMPTS);
-        match rename_result {
-            Ok(()) => {}
-            Err(e) if is_cross_device(&e) => {
-                let bytes = fs::read(&src)?;
-                self.write_file_retry(&dest, &bytes)?;
-                retry_io(|| fs::remove_file(&src), DEFAULT_FS_ATTEMPTS).map_err(|err| {
-                    SnapshotError::Lock(lock_message("remove", &src, DEFAULT_FS_ATTEMPTS, &err))
-                })?;
-            }
-            Err(e) => {
-                return Err(SnapshotError::Lock(lock_message(
-                    "move to trash",
-                    &src,
-                    DEFAULT_FS_ATTEMPTS,
-                    &e,
-                )));
-            }
+    fn archive_source_matches(
+        &self,
+        src: &Path,
+        cur: &ScannedFile,
+    ) -> Result<(), SnapshotError> {
+        archive_dirs(src.parent().ok_or_else(|| SnapshotError::Invalid("missing source parent".into()))?, false)?;
+        let meta = fs::symlink_metadata(src)?;
+        if archive_link(&meta) || !meta.is_file() || meta.len() != cur.size
+            || file_mode(&meta) != cur.mode || sha256_file(src)? != cur.sha256
+        {
+            return Err(SnapshotError::StalePlan);
         }
+        Ok(())
+    }
+
+    fn trash_file(
+        &self,
+        rel: &str,
+        dest: &Path,
+        cur: &ScannedFile,
+        guarded: bool,
+    ) -> Result<PathBuf, SnapshotError> {
+        let src = self.workspace_identity.join(rel_to_pathbuf(rel)?);
+        self.archive_source_matches(&src, cur)?;
+        let parent = dest.parent().ok_or_else(|| SnapshotError::Invalid("missing archive parent".into()))?;
+        archive_dirs(parent, true)?;
+        if archive_occupied(dest)? {
+            return Err(SnapshotError::StalePlan);
+        }
+        // Unlike rename, a hard link cannot overwrite an existing leaf.
+        // Do not silently retry publication/removal after a path check:
+        // errors leave source intact (or a verified copy) for operator review.
+        // Delete the original only after publication and content recheck.
+        if guarded {
+            self.guard_workspace()?;
+        }
+        let link = fs::hard_link(&src, dest);
+        match link {
+            Ok(()) => {}
+            Err(err) if is_cross_device(&err) => {
+                // Cross-device publication uses a create-new private staging
+                // leaf on the destination filesystem. The final link remains
+                // create-only; copying directly to the final name is unsafe.
+                archive_dirs(parent, false)?;
+                let tmp = dest.with_file_name(format!(".bbox-trash-{}.tmp", gen_id("t")));
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut out = options.open(&tmp)?;
+                let staged = (|| -> Result<(), SnapshotError> {
+                    let mut input = File::open(&src)?;
+                    std::io::copy(&mut input, &mut out)?;
+                    out.set_permissions(input.metadata()?.permissions())?;
+                    out.sync_all()?;
+                    self.archive_source_matches(&src, cur)?;
+                    archive_dirs(parent, false)?;
+                    let meta = fs::symlink_metadata(&tmp)?;
+                    if archive_link(&meta) || !meta.is_file() || meta.len() != cur.size
+                        || sha256_file(&tmp)? != cur.sha256 || archive_occupied(dest)?
+                    {
+                        return Err(SnapshotError::StalePlan);
+                    }
+                    fs::hard_link(&tmp, dest)?;
+                    Ok(())
+                })();
+                // A failed copy/publication never deletes the source. On
+                // uncertainty retain the scratch copy rather than deleting a
+                // path potentially replaced by another writer.
+                #[cfg(unix)]
+                let owned = {
+                    use std::os::unix::fs::MetadataExt;
+                    out.metadata().ok().zip(fs::symlink_metadata(&tmp).ok())
+                        .is_some_and(|(a, b)| !archive_link(&b) && a.dev() == b.dev() && a.ino() == b.ino())
+                };
+                #[cfg(not(unix))]
+                let owned = staged.is_ok();
+                drop(out);
+                if owned && archive_dirs(parent, false).is_ok() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                staged?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        archive_dirs(parent, false)?;
+        let saved = fs::symlink_metadata(dest)?;
+        if archive_link(&saved) || !saved.is_file() || saved.len() != cur.size
+            || file_mode(&saved) != cur.mode || sha256_file(dest)? != cur.sha256
+        {
+            return Err(SnapshotError::StalePlan);
+        }
+        if guarded {
+            self.guard_workspace()?;
+        }
+        self.archive_source_matches(&src, cur)?;
+        fs::remove_file(&src)?;
 
         // Remove empty directories left behind (never removes workspace root).
         let mut current = src.parent().map(|p| p.to_path_buf());
         while let Some(dir) = current {
-            if dir == self.workspace_root || !dir.starts_with(&self.workspace_root) {
+            if dir == self.workspace_identity || !dir.starts_with(&self.workspace_identity) {
                 break;
             }
             match fs::remove_dir(&dir) {
@@ -1178,7 +1395,7 @@ impl SnapshotEngine {
                 Err(_) => break,
             }
         }
-        Ok(dest)
+        Ok(dest.to_path_buf())
     }
 
     fn verify_clean(&self, targets: &BTreeMap<String, TargetState>) -> Result<bool, SnapshotError> {
@@ -1222,5 +1439,47 @@ impl SnapshotEngine {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn selected_destination_appearing_after_preflight_is_not_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(home.path()).unwrap());
+        let session = "s_archive_test";
+        ledger
+            .create_session(
+                session,
+                "mock",
+                &workspace.path().to_string_lossy(),
+                "policy",
+                Some(now_ms()),
+            )
+            .unwrap();
+        let engine =
+            SnapshotEngine::open(home.path(), workspace.path(), ledger, session).unwrap();
+        engine.begin_session().unwrap();
+        fs::write(workspace.path().join("new.txt"), b"new").unwrap();
+        let _guard = engine.lock_op();
+        let (_report, scan) = engine.refresh_locked().unwrap();
+        let targets = engine.resolve_targets(None).unwrap();
+        let _archive_guard = ARCHIVE_LOCK.lock().unwrap();
+        let dest = engine
+            .plan_archives(&scan, &targets)
+            .unwrap()
+            .remove("new.txt")
+            .unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"prior").unwrap();
+        assert!(engine
+            .trash_file("new.txt", &dest, scan.files.get("new.txt").unwrap(), true)
+            .is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"prior");
+        assert_eq!(fs::read(workspace.path().join("new.txt")).unwrap(), b"new");
     }
 }
