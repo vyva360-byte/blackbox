@@ -77,7 +77,7 @@ test('route observations are separate and ignore payload content and unrelated e
 test('first loaded empty session offers guide once, preserves manual close, search misses do not reseat it',()=>{
   const f=fixture();f.state.viewSession='selected';f.state.loadedOnce=true;
   f.state.sessionsLoad='ready';f.state.activeSessionId='selected';f.state.sessionsActiveId='selected';
-  f.state.sessions=[{session:{id:'selected'},events_count:0}];
+  f.state.sessions=[{session:{id:'selected'},events_count:0}];f.state.detailFresh=true;
   f.state.detail=detail('selected',[]);f.renderTimeline(true);assert.equal(f.get('setupGuide').open,true);
   f.get('setupGuide').open=false;f.renderTimeline(true);assert.equal(f.get('setupGuide').open,false);
   f.state.detail=detail('selected',[{seq:1,kind:'llm_call',decision:'allow',payload_json:'{}'}]);f.state.timelineQuery='other';f.renderTimeline(true);

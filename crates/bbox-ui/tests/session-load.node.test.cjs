@@ -28,13 +28,14 @@ function fixture() {
   const document = {readyState:'loading',getElementById:get,addEventListener(){},querySelectorAll(){return [];}};
   let sessions = {status:200, body:{sessions:[]}}, status = {status:200, body:{}};
   const detail = {session:{id:'synthetic-1',status:'completed'},events:[{seq:1,kind:'llm_call',decision:'allow',provider:'Synthetic',model:'fixture',payload_json:'{}'}]};
+  let detailAnswer = null;
   const ctx = {document,fetch: async (url, options) => {
     calls.push([url,options.method]);
     let answer;
     if(url==='/api/sessions') answer=sessions;
     else if(url==='/api/status') answer=status;
     else if(url==='/api/approvals') answer={status:200,body:{approvals:[]}};
-    else if(url==='/api/sessions/synthetic-1') answer={status:200,body:detail};
+    else if(url==='/api/sessions/synthetic-1') answer=detailAnswer || {status:200,body:detail};
     else throw new Error('unexpected synthetic request '+url);
     if(answer.error) throw new Error('synthetic transport failure');
     return {ok:answer.status===200,status:answer.status,text:async()=>typeof answer.raw==='string'?answer.raw:JSON.stringify(answer.body)};
@@ -43,7 +44,7 @@ function fixture() {
   const {state,refreshAll,renderTimeline,renderSessions,bind}=ctx.sessionTest;
   get('setupHarness').value='opencode';bind();
   return {state,get,calls,refreshAll,renderTimeline,renderSessions,
-    sessions(value){sessions=value;},status(value){status=value;},detailEvents(value){detail.events=value;}};
+    sessions(value){sessions=value;},status(value){status=value;},detailEvents(value){detail.events=value;},detailResponse(value){detailAnswer=value;}};
 }
 const entry = {session:{id:'synthetic-1',status:'completed',harness:'fixture'},events_count:1};
 const checks = f => {
@@ -131,4 +132,22 @@ test('sole active zero-event session may offer first-run only after successful l
   await f.refreshAll(false,false);assert.equal(f.get('setupGuide').open,true);
   f.get('setupGuide').open=false;await f.refreshAll(false,false);
   assert.equal(f.get('setupGuide').open,false);
+});
+
+
+test('fresh sole-active list cannot auto-offer from cached zero detail when current detail read fails',async()=>{
+  for (const missing of [{error:true},{status:503,body:{error:{message:'fixture unavailable'}}},{status:200,body:{session:{id:'synthetic-1'},events:null}},{status:200,body:{session:{id:'other'},events:[]}}]) {
+    const f=fixture();f.status({status:200,body:{session_id:'synthetic-1'}});
+    f.detailEvents([]);f.sessions({error:true});
+    await f.refreshAll(false,true);
+    assert.equal(f.get('setupGuide').open,false);
+    assert.match(f.get('setupEvidence').textContent,/Last loaded session: 0 event/);
+    f.sessions({status:200,body:{sessions:[{...entry,events_count:0}],active_session_id:'synthetic-1'}});
+    f.detailResponse(missing);await f.refreshAll(false,false);
+    assert.equal(f.get('setupGuide').open,false);
+    assert.equal(f.state.setupGuideOffered,false);
+    assert.match(f.get('setupEvidence').textContent,/Last loaded session: 0 event/);
+    f.detailResponse(null);await f.refreshAll(false,false);
+    assert.equal(f.get('setupGuide').open,true);
+  }
 });

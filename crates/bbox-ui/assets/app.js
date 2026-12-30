@@ -10,6 +10,8 @@
     viewSession: null,
     status: null,
     detail: null,
+    detailFresh: false,
+    detailSelectionEpoch: 0,
     sessions: [],
     sessionsLoad: 'loading',
     sessionsActiveId: null,
@@ -396,7 +398,7 @@
     const firstActiveEmpty = state.sessionsLoad === 'ready' && state.viewSession &&
       state.viewSession === state.activeSessionId && state.viewSession === state.sessionsActiveId &&
       state.sessions.length === 1 && state.sessions[0].session.id === state.viewSession &&
-      state.sessions[0].events_count === 0 && evidence.loaded && evidence.count === 0;
+      state.sessions[0].events_count === 0 && state.detailFresh && evidence.loaded && evidence.count === 0;
     let message = 'No matching session data loaded. Connection is not verified.';
     if (evidence.loaded) {
       message = 'Last loaded session: ' + fmtInt(evidence.count) + ' event(s). '
@@ -981,6 +983,7 @@
   async function refreshAll(includeDiff, forceTimeline) {
     if (state.refreshing) { state.refreshQueued = true; return; }
     state.refreshing = true;
+    state.detailFresh = false;
     try {
       const jobs = [];
       jobs.push(api('/api/status').then((d) => {
@@ -1027,9 +1030,14 @@
 
       if (state.viewSession) {
         const detailId = state.viewSession;
+        const selectionEpoch = state.detailSelectionEpoch;
         try {
           const detail = await api(`/api/sessions/${encodeURIComponent(detailId)}`);
-          if (state.viewSession === detailId && detail?.session?.id === detailId) state.detail = detail;
+          if (state.viewSession === detailId && state.detailSelectionEpoch === selectionEpoch &&
+            detail?.session?.id === detailId && Array.isArray(detail.events)) {
+            state.detail = detail;
+            state.detailFresh = true;
+          }
         } catch (err) {
           if (err.status === 404 && state.viewSession === detailId && state.activeSessionId && detailId !== state.activeSessionId) {
             selectSession(state.activeSessionId);
@@ -1098,6 +1106,8 @@
     if (!id || id === state.viewSession) return;
     state.viewSession = id;
     state.detail = null;
+    state.detailFresh = false;
+    state.detailSelectionEpoch += 1;
     state.diff = null;
     state.diffError = null;
     state.diffStep = null;
