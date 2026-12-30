@@ -428,76 +428,89 @@ async fn diff_and_rewind_endpoints() {
         json!({"dry_run": true}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "dry run: {report}");
-    assert_eq!(report["dry_run"], true);
-    assert_eq!(report["restored"], 1);
-    assert_eq!(report["recreated"], 1);
-    assert_eq!(report["trashed"], 1);
-    assert!(
-        ws.join("new.txt").exists(),
-        "dry-run must not delete new files"
-    );
-    assert_eq!(
-        fs::read_to_string(ws.join("a.txt")).unwrap(),
-        "alpha changed\n"
-    );
-    assert!(!ws.join("del.txt").exists());
-
-    let plan_id = report["plan_id"].as_str().expect("server preview receipt").to_string();
-    assert_eq!(report["expires_in_ms"], 60_000);
-
     // Direct clients may not bypass the reviewed preview.
-    let (status, rejected) = post_json(
+    let (missing_status, rejected) = post_json(
         &ctx.router,
         &format!("/api/sessions/{sid}/rewind"),
         json!({"dry_run": false}),
     ).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(missing_status, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "REWIND_PLAN_REQUIRED");
     assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha changed\n");
 
-    // Real rewind restores the baseline bit-for-bit.
-    let (status, report) = post_json(
-        &ctx.router,
-        &format!("/api/sessions/{sid}/rewind"),
-        json!({"dry_run": false, "plan_id": plan_id}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "rewind: {report}");
-    assert_eq!(report["dry_run"], false);
-    assert_eq!(report["workspace_clean"], true);
-    assert_eq!(report["restored"], 1);
-    assert_eq!(report["recreated"], 1);
-    assert_eq!(report["trashed"], 1);
-    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha\n");
-    assert_eq!(
-        fs::read_to_string(ws.join("del.txt")).unwrap(),
-        "delete me\n"
-    );
-    assert_eq!(
-        fs::read_to_string(ws.join("stay.txt")).unwrap(),
-        "unchanged\n"
-    );
-    assert!(
-        !ws.join("new.txt").exists(),
-        "created file must leave the workspace"
-    );
-    let trashed = ctx.state.home.join("rewound").join(sid).join("new.txt");
-    assert!(
-        trashed.exists(),
-        "created file archived at {}",
-        trashed.display()
-    );
-    assert_eq!(fs::read_to_string(&trashed).unwrap(), "fresh file\n");
+    #[cfg(not(unix))]
+    {
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(report["error"]["code"], "REWIND_IDENTITY_UNAVAILABLE");
+        assert!(ws.join("new.txt").exists());
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha changed\n");
+        assert!(!ws.join("del.txt").exists());
+    }
 
-    // A used receipt cannot be replayed, and empty body never commits.
-    let (status, rejected) = post_json(
-        &ctx.router,
-        &format!("/api/sessions/{sid}/rewind"),
-        json!({"dry_run": false, "plan_id": plan_id}),
-    ).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
+    #[cfg(unix)]
+    {
+        assert_eq!(status, StatusCode::OK, "dry run: {report}");
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["restored"], 1);
+        assert_eq!(report["recreated"], 1);
+        assert_eq!(report["trashed"], 1);
+        assert!(
+            ws.join("new.txt").exists(),
+            "dry-run must not delete new files"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "alpha changed\n"
+        );
+        assert!(!ws.join("del.txt").exists());
+
+        let plan_id = report["plan_id"].as_str().expect("server preview receipt").to_string();
+        assert_eq!(report["expires_in_ms"], 60_000);
+
+        // Real rewind restores the baseline bit-for-bit.
+        let (status, report) = post_json(
+            &ctx.router,
+            &format!("/api/sessions/{sid}/rewind"),
+            json!({"dry_run": false, "plan_id": plan_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "rewind: {report}");
+        assert_eq!(report["dry_run"], false);
+        assert_eq!(report["workspace_clean"], true);
+        assert_eq!(report["restored"], 1);
+        assert_eq!(report["recreated"], 1);
+        assert_eq!(report["trashed"], 1);
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha\n");
+        assert_eq!(
+            fs::read_to_string(ws.join("del.txt")).unwrap(),
+            "delete me\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("stay.txt")).unwrap(),
+            "unchanged\n"
+        );
+        assert!(
+            !ws.join("new.txt").exists(),
+            "created file must leave the workspace"
+        );
+        let trashed = ctx.state.home.join("rewound").join(sid).join("new.txt");
+        assert!(
+            trashed.exists(),
+            "created file archived at {}",
+            trashed.display()
+        );
+        assert_eq!(fs::read_to_string(&trashed).unwrap(), "fresh file\n");
+
+        // A used receipt cannot be replayed, and empty body never commits.
+        let (status, rejected) = post_json(
+            &ctx.router,
+            &format!("/api/sessions/{sid}/rewind"),
+            json!({"dry_run": false, "plan_id": plan_id}),
+        ).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
+    }
+
     let req = Request::builder()
         .method("POST")
         .uri(format!("/api/sessions/{sid}/rewind"))
@@ -537,6 +550,7 @@ async fn diff_and_rewind_endpoints() {
     assert_eq!(value["error"]["code"], "DIFF_UNAVAILABLE");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rewind_receipt_rejects_unreviewed_changes_and_is_single_use() {
     let ctx = setup();
@@ -583,6 +597,53 @@ async fn rewind_receipt_rejects_unreviewed_changes_and_is_single_use() {
     assert_eq!(fs::read_to_string(ws.join("reviewed.txt")).unwrap(), "baseline");
     assert!(!ws.join("new-after-preview.txt").exists());
     assert_eq!(fs::read_to_string(ctx.state.home.join("rewound").join(&ctx.state.session_id).join("new-after-preview.txt")).unwrap(), "unreviewed new");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_receipt_rejects_same_path_new_physical_directory() {
+    use std::os::unix::fs::MetadataExt;
+
+    let ctx = setup();
+    let ws = ctx.ws.path();
+    fs::write(ws.join("file.txt"), "baseline").unwrap();
+    let engine = SnapshotEngine::open(
+        &ctx.state.home,
+        ws,
+        ctx.state.ledger.clone(),
+        &ctx.state.session_id,
+    ).unwrap();
+    engine.begin_session().unwrap();
+    fs::write(ws.join("file.txt"), "reviewed change").unwrap();
+    let uri = format!("/api/sessions/{}/rewind", ctx.state.session_id);
+    let (status, preview) = post_json(&ctx.router, &uri, json!({"dry_run":true})).await;
+    assert_eq!(status, StatusCode::OK);
+    let plan_id = preview["plan_id"].as_str().unwrap();
+    let before = fs::metadata(ws).unwrap();
+    let canonical = fs::canonicalize(ws).unwrap();
+
+    let original = ctx._home.path().join("original-root");
+    fs::rename(ws, &original).unwrap();
+    fs::create_dir(ws).unwrap();
+    fs::copy(original.join("file.txt"), ws.join("file.txt")).unwrap();
+    let after = fs::metadata(ws).unwrap();
+    assert_eq!(fs::canonicalize(ws).unwrap(), canonical);
+    assert_ne!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    assert_eq!(
+        fs::metadata(original.join("file.txt")).unwrap().mode(),
+        fs::metadata(ws.join("file.txt")).unwrap().mode()
+    );
+
+    let (status, rejected) = post_json(
+        &ctx.router,
+        &uri,
+        json!({"dry_run":false,"plan_id":plan_id}),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rejected["error"]["code"], "REWIND_PLAN_STALE");
+    assert_eq!(fs::read_to_string(ws.join("file.txt")).unwrap(), "reviewed change");
+    assert_eq!(fs::read_to_string(original.join("file.txt")).unwrap(), "reviewed change");
+    assert!(!ctx.state.home.join("rewound").exists());
 }
 
 #[tokio::test]

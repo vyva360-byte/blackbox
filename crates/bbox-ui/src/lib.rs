@@ -482,6 +482,9 @@ mod rewind_plan_tests {
 fn rewind_error(err: SnapshotError, dry_run: bool) -> ApiError {
     match err {
         error @ SnapshotError::StalePlan => ApiError::conflict("REWIND_PLAN_STALE", error.to_string()),
+        error @ SnapshotError::RewindIdentityUnavailable => {
+            ApiError::conflict("REWIND_IDENTITY_UNAVAILABLE", error.to_string())
+        }
         error @ SnapshotError::RewindInterrupted(_) => ApiError::conflict("REWIND_INTERRUPTED", error.to_string()),
         other => {
             let message = if dry_run {

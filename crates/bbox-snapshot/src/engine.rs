@@ -96,6 +96,34 @@ fn mode_matches(_current: i64, _target: Option<i64>) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn directory_identity(canonical: &Path) -> Result<DirectoryIdentity, SnapshotError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(canonical)?;
+    // A canonical path may itself have been replaced since resolution.
+    // Do not follow a replacement link, and do not accept missing inode ids.
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.ino() == 0 {
+        return Err(SnapshotError::RewindIdentityUnavailable);
+    }
+    Ok(DirectoryIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn directory_identity(_canonical: &Path) -> Result<DirectoryIdentity, SnapshotError> {
+    // Stable Rust's Windows MetadataExt does not expose the required file id.
+    // A path-only or creation-time fallback is not safe for guarded receipts.
+    Err(SnapshotError::RewindIdentityUnavailable)
+}
+
 // All engines in this runtime that address the same canonical workspace use
 // the same operation lock, including the watcher, diff and API rewind engines.
 // This coordinates BLACKBOX operations in this process, not external editors
@@ -128,6 +156,7 @@ pub struct SnapshotEngine {
     session_id: String,
     config: SnapshotConfig,
     workspace_identity: PathBuf,
+    physical_workspace_identity: Option<DirectoryIdentity>,
     op_lock: Arc<Mutex<()>>,
 }
 
@@ -154,6 +183,7 @@ impl SnapshotEngine {
         // operations reject. Guarded rewinds require a fresh canonical match.
         let identity =
             fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let physical_workspace_identity = directory_identity(&identity).ok();
         let op_lock = workspace_lock(&identity);
         Ok(Self {
             home: home.to_path_buf(),
@@ -162,6 +192,7 @@ impl SnapshotEngine {
             session_id: session_id.to_string(),
             config,
             workspace_identity: identity,
+            physical_workspace_identity,
             op_lock,
         })
     }
@@ -771,7 +802,13 @@ impl SnapshotEngine {
     }
 
     fn guard_workspace(&self) -> Result<(), SnapshotError> {
-        if fs::canonicalize(&self.workspace_root)? != self.workspace_identity {
+        let physical = self
+            .physical_workspace_identity
+            .ok_or(SnapshotError::RewindIdentityUnavailable)?;
+        let canonical = fs::canonicalize(&self.workspace_root)?;
+        if canonical != self.workspace_identity
+            || directory_identity(&canonical)? != physical
+        {
             return Err(SnapshotError::StalePlan);
         }
         Ok(())
@@ -855,8 +892,12 @@ impl SnapshotEngine {
             .map(|(path, file)| (path, (&file.sha256, file.mode, file.size)))
             .collect();
         let versions = self.ledger.list_file_versions(&self.session_id)?;
+        let physical = self
+            .physical_workspace_identity
+            .ok_or(SnapshotError::RewindIdentityUnavailable)?;
         let bytes = serde_json::to_vec(&(
             &self.workspace_identity,
+            physical,
             &self.session_id,
             step,
             targets,
@@ -865,6 +906,7 @@ impl SnapshotEngine {
             versions,
         ))
         .map_err(bbox_core::CoreError::from)?;
+        self.guard_workspace()?;
         Ok(sha256_hex(&bytes))
     }
 

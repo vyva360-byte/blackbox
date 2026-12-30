@@ -350,16 +350,29 @@ Unknown, expired, used, wrong-session/step or changed-state plans require a
 new preview; do not retry a previous id. The local API trust boundary is
 unchanged: a receipt is correlation, not user authentication.
 
-The guarded engine compares the canonical workspace, session, step,
-snapshot history, current eligible file contents/modes/absence and resolved
-target hashes under one shared workspace-operation lock in the current
-BLACKBOX process. Tracked files that cannot be safely observed (such as
-oversized or symlink targets) fail closed; paths are rechecked immediately
+The guarded engine compares the canonical workspace path and physical Unix
+directory identity (device + inode), session, step, snapshot history, current
+eligible file contents/modes/absence and resolved target hashes under one
+shared workspace-operation lock in the current BLACKBOX process. A replaced
+directory with a different physical identity is rejected even when the
+canonical path and eligible file contents match.
+The physical directory identity is checked again before each action.
+Guarded HTTP previews fail closed with `409 REWIND_IDENTITY_UNAVAILABLE` on
+non-Unix platforms (including Windows) or when a physical identity cannot be
+obtained. This Linux preview does not claim macOS or Windows native support;
+Windows needs a verified native handle identity before guarded HTTP receipts
+can be enabled. Tracked files that cannot be safely observed (such as oversized
+or symlink targets) fail closed; paths are rechecked immediately
 before each action. This does **not** lock external editors or independent
 BLACKBOX processes, nor make a multi-file rewind a filesystem transaction.
 Pause other writers; interruption may leave some completed actions, so
-inspect the original workspace before retrying. Explicit CLI `bbox rewind`
-and its `--dry-run` option retain their existing direct operator contract;
+inspect the original workspace before retrying. Device/inode numbers are
+filesystem identities, not durable authentication or a lease; inode reuse
+after deletion and noncooperating rename races are not claimed prevented.
+The existing recoverable archive implementation also assumes a trusted
+BLACKBOX home directory (including its descendants). Archive destination
+no-follow hardening is a separate required defect, not addressed here. Explicit
+CLI `bbox rewind` and its `--dry-run` option retain their existing operator contract;
 the plan receipt is required for the HTTP API only.
 
 The UI JavaScript refreshes state on SSE events and also polls periodically, so an inspector started

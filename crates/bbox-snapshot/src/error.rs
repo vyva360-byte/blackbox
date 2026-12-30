@@ -14,6 +14,8 @@ pub enum SnapshotError {
     Lock(String),
     #[error("rollback preview is stale or the workspace cannot be safely verified; create a fresh preview")]
     StalePlan,
+    #[error("guarded HTTP rollback requires a verifiable physical workspace directory identity; unavailable on this platform or filesystem")]
+    RewindIdentityUnavailable,
     #[error("rollback interrupted; inspect the original workspace before retrying: {0}")]
     RewindInterrupted(String),
     #[error("invalid snapshot request: {0}")]
