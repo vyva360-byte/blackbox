@@ -20,6 +20,9 @@
     diffInFlight: false,
     diffStep: null,
     rewindPlan: null,
+    rewindContext: null,
+    rewindEpoch: 0,
+    rewindPhase: null,
     rewindResult: null,
     expandedEvents: new Set(),
     filter: 'all',
@@ -729,6 +732,39 @@
     if (panel && !state.rewindPlan && !state.rewindResult) panel.classList.add('hidden');
   }
 
+  // A preview is consent for one session and step, not whichever tab is
+  // selected when a network response or click arrives. No server-side CAS is
+  // implied: the workspace may still change between preview and execution.
+  function rewindTarget() {
+    return { sessionId: state.viewSession, step: state.diffStep ?? null, epoch: state.rewindEpoch };
+  }
+
+  function sameRewindTarget(target) {
+    return !!target && target.sessionId === state.viewSession &&
+      target.step === (state.diffStep ?? null) && target.epoch === state.rewindEpoch;
+  }
+
+  function validRewindReport(report, target, dryRun) {
+    if (!report || report.session_id !== target.sessionId || report.step !== target.step ||
+        report.dry_run !== dryRun || !Array.isArray(report.actions)) return false;
+    const counts = { restore: 0, recreate: 0, trash: 0, unchanged: 0 };
+    for (const action of report.actions) {
+      if (!action || typeof action.path !== 'string' ||
+          !Object.prototype.hasOwnProperty.call(counts, action.action)) return false;
+      counts[action.action] += 1;
+    }
+    return report.restored === counts.restore && report.recreated === counts.recreate &&
+      report.trashed === counts.trash && report.unchanged === counts.unchanged;
+  }
+
+  function invalidateRewind() {
+    state.rewindEpoch += 1;
+    state.rewindPlan = null;
+    state.rewindContext = null;
+    state.rewindResult = null;
+    renderRewindPanel();
+  }
+
   function renderRewindPanel() {
     const panel = $('rewindPanel');
     if (!panel) return;
@@ -758,6 +794,12 @@
       return;
     }
     const plan = state.rewindPlan;
+    if (!sameRewindTarget(state.rewindContext) ||
+        !validRewindReport(plan, state.rewindContext, true)) {
+      panel.className = 'rewind-panel hidden';
+      panel.innerHTML = '';
+      return;
+    }
     const changes = (plan.actions || []).filter((a) => a.action !== 'unchanged');
     const nothing = Number(plan.restored || 0) + Number(plan.recreated || 0) + Number(plan.trashed || 0) === 0;
     const shown = changes.slice(0, 40);
@@ -765,7 +807,7 @@
     panel.className = 'rewind-panel';
     panel.innerHTML = `
       <div class="rewind-title">⟲ Rollback Plan <span class="badge orange">DRY RUN</span></div>
-      <div class="rewind-sub">${nothing
+      <div class="rewind-sub">Session <span class="mono">${esc(plan.session_id)}</span> · ${plan.step === null ? 'session baseline' : 'step ' + esc(plan.step)}. ${nothing
         ? 'The workspace already matches the session baseline — nothing needs to be rewound.'
         : `This will restore <strong>${fmtInt(plan.restored)}</strong> modified file(s), recreate <strong>${fmtInt(plan.recreated)}</strong> deleted file(s), and archive <strong>${fmtInt(plan.trashed)}</strong> newly created file(s) to <code>~/.blackbox/rewound/${esc(plan.session_id)}/</code>. Nothing is deleted.`}</div>
       <div class="rewind-counts">
@@ -783,74 +825,111 @@
 
   async function loadDiff(showLoading) {
     if (!state.viewSession || state.diffInFlight) return;
+    const target = rewindTarget();
     state.diffInFlight = true;
     if (showLoading) { state.diffLoading = true; renderDiff(); }
     try {
-      const q = state.diffStep ? '?step=' + encodeURIComponent(state.diffStep) : '';
-      const data = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/diff${q}`);
+      const q = target.step === null ? '' : '?step=' + encodeURIComponent(target.step);
+      const data = await api(`/api/sessions/${encodeURIComponent(target.sessionId)}/diff${q}`);
+      if (!sameRewindTarget(target)) return;
+      if (!data || data.session_id !== target.sessionId) throw new Error('Diff does not match the selected session.');
       state.diff = data;
       state.diffError = null;
     } catch (err) {
+      if (!sameRewindTarget(target)) return;
       state.diff = null;
       state.diffError = err.message || 'Diff unavailable';
     } finally {
       state.diffInFlight = false;
       state.diffLoading = false;
       renderDiff();
+      if (!sameRewindTarget(target) && state.tab === 'diff') scheduleRefresh(60, true);
     }
   }
 
   async function startDryRun() {
     if (!state.viewSession || state.busy['rewind']) return;
+    invalidateRewind();
+    const target = rewindTarget();
     setBusy('rewind', true);
+    state.rewindPhase = 'preview';
     const btn = $('rollbackBtn');
     if (btn) btn.disabled = true;
     try {
       const body = { dry_run: true };
-      if (state.diffStep) body.step = state.diffStep;
-      const report = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/rewind`, {
+      if (target.step !== null) body.step = target.step;
+      const report = await api(`/api/sessions/${encodeURIComponent(target.sessionId)}/rewind`, {
         method: 'POST',
         body: JSON.stringify(body),
       });
+      if (!sameRewindTarget(target)) return;
+      if (!validRewindReport(report, target, true)) throw new Error('Rollback preview does not match this session and step.');
       state.rewindPlan = report;
-      state.rewindResult = null;
+      state.rewindContext = target;
       renderRewindPanel();
       const panel = $('rewindPanel');
       if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err) {
-      toast(err.message || 'Could not build rollback plan.', 'err');
+      if (sameRewindTarget(target)) toast(err.message || 'Could not build rollback plan.', 'err');
     } finally {
+      state.rewindPhase = null;
       setBusy('rewind', false);
       if (btn) btn.disabled = false;
-      if (state.rewindPlan && !state.rewindResult) renderRewindPanel();
+      renderRewindPanel();
     }
   }
 
   async function confirmRewind() {
-    if (!state.viewSession || state.busy['rewind']) return;
+    if (state.busy['rewind']) return;
+    const target = state.rewindContext;
+    const plan = state.rewindPlan;
+    if (!sameRewindTarget(target) || !validRewindReport(plan, target, true) ||
+        plan.restored + plan.recreated + plan.trashed === 0) {
+      invalidateRewind();
+      toast('Create a fresh rollback plan for the selected session and step.', 'warn');
+      return;
+    }
+    // Consume the reviewed preview before the request: even a failed request
+    // requires a fresh preview, never a replay of uncertain consent.
+    state.rewindPlan = null;
+    state.rewindContext = null;
     setBusy('rewind', true);
+    state.rewindPhase = 'commit';
+    const btn = $('rollbackBtn');
+    if (btn) btn.disabled = true;
     renderRewindPanel();
     try {
       const body = { dry_run: false };
-      if (state.diffStep) body.step = state.diffStep;
-      const report = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}/rewind`, {
+      if (target.step !== null) body.step = target.step;
+      const report = await api(`/api/sessions/${encodeURIComponent(target.sessionId)}/rewind`, {
         method: 'POST',
         body: JSON.stringify(body),
       });
+      if (!validRewindReport(report, target, false) || typeof report.workspace_clean !== 'boolean') {
+        throw new Error('Rollback response could not be verified. Review the original session before trying again.');
+      }
+      if (!sameRewindTarget(target)) {
+        toast('Rollback response received for ' + target.sessionId + '. Return to that session to inspect the workspace.', 'warn');
+        return;
+      }
       state.rewindResult = report;
-      state.rewindPlan = null;
       renderRewindPanel();
       toast(report.workspace_clean
         ? `Atomic rollback complete in ${report.duration_ms} ms — workspace clean.`
-        : `Rollback finished in ${report.duration_ms} ms, but the workspace is not fully clean.`, report.workspace_clean ? 'ok' : 'warn');
+        : 'Rollback finished, but the workspace is not fully clean.', report.workspace_clean ? 'ok' : 'warn');
       await refreshAll(false, true);
-      state.diff = null;
-      await loadDiff(true);
+      if (sameRewindTarget(target)) {
+        state.diff = null;
+        await loadDiff(true);
+      }
     } catch (err) {
-      toast(err.message || 'Rollback failed.', 'err');
+      toast(err.message || 'Rollback failed. Review the original session before trying again.', 'err');
       renderRewindPanel();
     } finally {
+      state.rewindPhase = null;
       setBusy('rewind', false);
+      if (btn) btn.disabled = false;
+      renderDiff();
       renderRewindPanel();
     }
   }
@@ -895,12 +974,13 @@
       await Promise.all(jobs);
 
       if (state.viewSession) {
+        const detailId = state.viewSession;
         try {
-          state.detail = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}`);
+          const detail = await api(`/api/sessions/${encodeURIComponent(detailId)}`);
+          if (state.viewSession === detailId && detail?.session?.id === detailId) state.detail = detail;
         } catch (err) {
-          if (err.status === 404 && state.activeSessionId && state.viewSession !== state.activeSessionId) {
-            state.viewSession = state.activeSessionId;
-            try { state.detail = await api(`/api/sessions/${encodeURIComponent(state.viewSession)}`); } catch (_) { /* keep previous */ }
+          if (err.status === 404 && state.viewSession === detailId && state.activeSessionId && detailId !== state.activeSessionId) {
+            selectSession(state.activeSessionId);
           }
         }
       }
@@ -968,8 +1048,9 @@
     state.detail = null;
     state.diff = null;
     state.diffError = null;
-    state.rewindPlan = null;
-    state.rewindResult = null;
+    state.diffStep = null;
+    invalidateRewind();
+    renderDiff();
     state.expandedEvents = new Set();
     state.lastTimelineSig = '';
     renderTimeline(true);
@@ -1001,10 +1082,12 @@
       try { ev = JSON.parse(event.data); } catch (_) { ev = null; }
       const isRewound = ev && ev.kind === 'rewound';
       scheduleRefresh(130, true);
-      if (isRewound && state.tab === 'diff') {
-        state.rewindPlan = null;
+      if (isRewound) {
+        // A commit consumes its plan before POST; its own SSE can arrive
+        // before the response. Other previews must be discarded.
+        if (state.rewindPhase !== 'commit') invalidateRewind();
         state.diff = null;
-        scheduleRefresh(250, true);
+        if (state.tab === 'diff') scheduleRefresh(250, true);
       }
     });
     es.onopen = () => setConn(true, 'live stream');
@@ -1123,9 +1206,8 @@
     });
 
     $('diffRefreshBtn').addEventListener('click', () => {
-      state.rewindPlan = null;
-      state.rewindResult = null;
-      renderRewindPanel();
+      invalidateRewind();
+      state.diff = null;
       loadDiff(true);
     });
     $('rollbackBtn').addEventListener('click', startDryRun);
@@ -1134,13 +1216,13 @@
       if (!btn || btn.disabled) return;
       const action = btn.getAttribute('data-rewind-action');
       if (action === 'confirm') confirmRewind();
-      else if (action === 'cancel') { state.rewindPlan = null; renderRewindPanel(); }
+      else if (action === 'cancel') invalidateRewind();
       else if (action === 'dismiss') { state.rewindResult = null; renderRewindPanel(); }
     });
 
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
-        if (state.rewindPlan) { state.rewindPlan = null; renderRewindPanel(); }
+        if (state.rewindPlan || state.rewindPhase === 'preview') invalidateRewind();
       }
     });
   }
