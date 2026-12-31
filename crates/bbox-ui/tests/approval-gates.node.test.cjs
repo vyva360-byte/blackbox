@@ -14,8 +14,8 @@ assert.ok(source.includes(entry));
 const exposed = source.replace(entry, `  globalThis.approvalTest = {
     state, approvalKind, approvalQuestions, questionKey, answerFor, setAnswer,
     clearAnswer, unansweredQuestions, responseForApproval, renderApprovals,
-    setApprovalFilter, syncApprovalTabs, bindApprovalGates, decideApproval,
-    firstMissingControl
+    approvalPanelSignature, setApprovalFilter, syncApprovalTabs, bindApprovalGates,
+    decideApproval, firstMissingControl
   };
 ` + entry);
 assert.notEqual(exposed, source);
@@ -169,7 +169,7 @@ function fixture(options = {}) {
   api.state.detail = { session: { id: 's_synthetic' }, events: [] };
   return {
     api, state: api.state, get, tabs, panels, badges, fetchCalls, approvals,
-    scrollByKind,
+    document, scrollByKind,
     setQuestionControls(controls) { questionControls = controls; },
     panelByKind,
   };
@@ -363,6 +363,28 @@ test('typing updates stay in the active textarea and do not rebuild the panel', 
   const signature = f.state.approvalPanelSigs.question;
   f.api.renderApprovals();
   assert.equal(f.state.approvalPanelSigs.question, signature);
+});
+
+test('polling does not rebuild an actively edited textarea and catches up after focus leaves', () => {
+  const q = approval('q_focus_guard', 'question', {
+    payload: { questions: [{ id: 'notes', question: 'Notes', allow_other: true, options: ['A'] }] },
+  });
+  const f = fixture({ approvals: [q] });
+  f.api.state.approvalFilter = 'question';
+  f.api.syncApprovalTabs();
+  f.api.renderApprovals();
+  const textarea = new Element({ tag: 'textarea' });
+  const panel = f.get('pendingQuestions');
+  panel.contains = node => node === textarea;
+  f.document.activeElement = textarea;
+  f.api.setAnswer(q, 0, 'text', 'editing in progress');
+  const frozen = panel.innerHTML;
+  f.api.renderApprovals();
+  assert.equal(panel.innerHTML, frozen);
+  assert.equal(f.api.approvalPanelSignature([q]).includes('editing in progress'), true);
+  f.document.activeElement = null;
+  f.api.renderApprovals();
+  assert.match(panel.innerHTML, /editing in progress/);
 });
 
 test('feedback and answers survive ordinary polling rerenders but clear after success', async () => {

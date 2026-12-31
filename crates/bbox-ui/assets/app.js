@@ -51,6 +51,12 @@
     setupGuideOffered: false,
   };
 
+  // Keep the complete structured response below the server's 32 KiB bound.
+  // Limits are per answer/feedback; required answers are never silently
+  // dropped to make a payload fit.
+  const MAX_ANSWER_BYTES = 1000;
+  const MAX_FEEDBACK_BYTES = 2000;
+
   const DECISION_CLASS = {
     allow: 'green',
     approved: 'green',
@@ -654,7 +660,7 @@
       if (!label) return null;
       return {
         label: label.slice(0, 200),
-        value: String(option.value == null ? label : option.value).slice(0, 4000),
+        value: fitUtf8(String(option.value == null ? label : option.value), MAX_ANSWER_BYTES),
       };
     }).filter((option) => option && option.value).slice(0, 20);
   }
@@ -681,7 +687,7 @@
     const answers = Object.assign({}, approvalAnswers(approval));
     answers[questionKey(approval, index)] = {
       kind: kind === 'option' ? 'option' : 'text',
-      value: String(value == null ? '' : value).slice(0, 8000),
+      value: fitUtf8(String(value == null ? '' : value), MAX_ANSWER_BYTES),
     };
     state.approvalAnswers.set(approval.id, answers);
     state.approvalErrors.delete(approval.id);
@@ -709,7 +715,7 @@
   }
 
   function setApprovalFeedback(approval, note) {
-    state.approvalFeedback.set(approval.id, { note: String(note == null ? '' : note).slice(0, 4000) });
+    state.approvalFeedback.set(approval.id, { note: fitUtf8(String(note == null ? '' : note), MAX_FEEDBACK_BYTES) });
   }
 
   function utf8Bytes(value) {
@@ -753,21 +759,6 @@
         sentiment: decision === 'deny' ? 'rejected' : 'accepted',
         note,
       };
-    }
-    // Keep the complete envelope below the server's 32 KiB hard limit even
-    // when every answer is multibyte. Trim answers, never the decision.
-    let encoded = JSON.stringify(response);
-    if (utf8Bytes(encoded) > 30000 && response.answers) {
-      const keys = Object.keys(response.answers);
-      while (keys.length && utf8Bytes(encoded) > 30000) {
-        const key = keys.pop();
-        delete response.answers[key];
-        encoded = JSON.stringify(response);
-      }
-      while (response.feedback && utf8Bytes(encoded) > 30000) {
-        response.feedback.note = fitUtf8(response.feedback.note, Math.max(0, utf8Bytes(response.feedback.note) - 512));
-        encoded = JSON.stringify(response);
-      }
     }
     return response;
   }
@@ -980,6 +971,14 @@
       const list = byKind[kind];
       const signature = approvalPanelSignature(list);
       if (state.approvalPanelSigs[kind] === signature) return;
+      const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+      const editing = active && panel.contains && panel.contains(active)
+        && ((active.tagName === 'TEXTAREA')
+          || (active.tagName === 'INPUT' && active.getAttribute('type') === 'radio'));
+      // Local typing/radio state must not replace a focused control every
+      // polling cycle. The old signature is retained so the next poll after
+      // focus leaves applies server changes.
+      if (editing) return;
       state.approvalPanelSigs[kind] = signature;
       const scrollTop = panel.scrollTop || 0;
       panel.innerHTML = list.length
@@ -1051,7 +1050,13 @@
     setBusy(key, true);
     renderApprovals();
     try {
-      const body = { decision, actor: 'web-ui', halt: !!halt, response: responseForApproval(approval, decision) };
+      const response = responseForApproval(approval, decision);
+      const responseBytes = utf8Bytes(JSON.stringify(response));
+      if (responseBytes > 32 * 1024) {
+        toast('The response is too large. Shorten the answers or feedback, then try again.', 'err');
+        return;
+      }
+      const body = { decision, actor: 'web-ui', halt: !!halt, response };
       await api(`/api/approvals/${encodeURIComponent(id)}/decision`, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -1745,7 +1750,9 @@
           const approval = state.approvalIndex.get(text.getAttribute('data-approval-text'));
           if (!approval) return;
           const index = Number(text.getAttribute('data-question-index'));
-          setAnswer(approval, index, 'text', text.value);
+          const limited = fitUtf8(text.value, MAX_ANSWER_BYTES);
+          if (limited !== text.value) text.value = limited;
+          setAnswer(approval, index, 'text', limited);
           panel.querySelectorAll(`[data-approval-answer="${cssEscape(approval.id)}"][data-question-index="${index}"]`)
             .forEach((input) => {
               input.checked = false;
@@ -1757,7 +1764,11 @@
         const feedback = event.target.closest && event.target.closest('[data-approval-feedback]');
         if (feedback) {
           const approval = state.approvalIndex.get(feedback.getAttribute('data-approval-feedback'));
-          if (approval) setApprovalFeedback(approval, feedback.value);
+          if (approval) {
+            const limited = fitUtf8(feedback.value, MAX_FEEDBACK_BYTES);
+            if (limited !== feedback.value) feedback.value = limited;
+            setApprovalFeedback(approval, limited);
+          }
         }
       });
     });
