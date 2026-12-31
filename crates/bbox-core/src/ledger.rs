@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{CoreError, Result};
 use crate::hash::{chain_event_hash, gen_id, now_ms, GENESIS_HASH};
 use crate::types::{
-    Approval, ChainStatus, EventRecord, FileSnapshot, FileVersion, NewApproval, NewEvent, Session,
-    SCHEMA_VERSION,
+    Approval, ApprovalKind, ChainStatus, EventRecord, FileSnapshot, FileVersion, NewApproval,
+    NewEvent, Session, MAX_APPROVAL_RESPONSE_BYTES, SCHEMA_VERSION,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS approvals (
     status TEXT NOT NULL DEFAULT 'pending',
     decision TEXT,
     decided_by TEXT,
-    decided_at_ms INTEGER
+    decided_at_ms INTEGER,
+    kind TEXT NOT NULL DEFAULT 'tool',
+    response_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id, status);
@@ -134,6 +136,21 @@ impl Ledger {
              PRAGMA foreign_keys=ON;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        // Additive migrations keep existing local ledgers readable and
+        // preserve their chain. Never destructively rewrite approval history.
+        let approval_columns = conn
+            .prepare("PRAGMA table_info(approvals)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !approval_columns.iter().any(|column| column == "kind") {
+            conn.execute(
+                "ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'tool'",
+                [],
+            )?;
+        }
+        if !approval_columns.iter().any(|column| column == "response_json") {
+            conn.execute("ALTER TABLE approvals ADD COLUMN response_json TEXT", [])?;
+        }
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -564,8 +581,8 @@ impl Ledger {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO approvals (id, session_id, ts_ms, expires_at_ms, tool_name, summary,
-                                    risk_reason, payload_json, rule_name, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending')",
+                                    risk_reason, payload_json, rule_name, status, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
             params![
                 a.id,
                 a.session_id,
@@ -575,7 +592,8 @@ impl Ledger {
                 a.summary,
                 a.risk_reason,
                 a.payload_json,
-                a.rule_name
+                a.rule_name,
+                a.kind.as_str()
             ],
         )?;
         fetch_approval(&conn, &a.id)?
@@ -596,7 +614,8 @@ impl Ledger {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, ts_ms, expires_at_ms, tool_name, summary, risk_reason,
-                    payload_json, rule_name, status, decision, decided_by, decided_at_ms
+                    payload_json, rule_name, status, decision, decided_by, decided_at_ms,
+                    kind, response_json
              FROM approvals
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR status = ?2)
              ORDER BY ts_ms DESC, id DESC",
@@ -609,15 +628,27 @@ impl Ledger {
         Ok(out)
     }
 
-    /// Decide a pending approval. `decision` must be `allow_once`, `allow_session`, or `deny`.
-    ///
-    /// Returns `NotFound` for unknown ids and `Conflict` when the approval is no longer pending.
+    /// Decide a pending approval without a structured response.
     pub fn decide_approval(
         &self,
         id: &str,
         decision: &str,
         actor: &str,
         halt_session: bool,
+    ) -> Result<Approval> {
+        self.decide_approval_with_response(id, decision, actor, halt_session, None)
+    }
+
+    /// Decide a pending approval and atomically persist an optional structured
+    /// human response. The response is informational; it never changes the
+    /// normalized allow/deny decision.
+    pub fn decide_approval_with_response(
+        &self,
+        id: &str,
+        decision: &str,
+        actor: &str,
+        halt_session: bool,
+        response: Option<&serde_json::Value>,
     ) -> Result<Approval> {
         let decision_norm = match decision
             .trim()
@@ -630,10 +661,11 @@ impl Ledger {
             "deny" | "denied" | "block" => "deny",
             other => {
                 return Err(CoreError::Invalid(format!(
-                "unknown approval decision `{other}` (expected allow_once, allow_session, or deny)"
-            )))
+                    "unknown approval decision `{other}` (expected allow_once, allow_session, or deny)"
+                )))
             }
         };
+        let response_json = validate_approval_response(response)?;
         let new_status = if decision_norm == "deny" {
             "denied"
         } else {
@@ -652,9 +684,10 @@ impl Ledger {
         let ts = now_ms();
         tx.execute(
             "UPDATE approvals
-             SET status = ?2, decision = ?3, decided_by = ?4, decided_at_ms = ?5
+             SET status = ?2, decision = ?3, decided_by = ?4, decided_at_ms = ?5,
+                 response_json = ?6
              WHERE id = ?1",
-            params![id, new_status, decision_norm, actor, ts],
+            params![id, new_status, decision_norm, actor, ts, response_json],
         )?;
         if halt_session {
             tx.execute(
@@ -827,7 +860,8 @@ fn fetch_approval(conn: &Connection, id: &str) -> Result<Option<Approval>> {
     let a = conn
         .query_row(
             "SELECT id, session_id, ts_ms, expires_at_ms, tool_name, summary, risk_reason,
-                    payload_json, rule_name, status, decision, decided_by, decided_at_ms
+                    payload_json, rule_name, status, decision, decided_by, decided_at_ms,
+                    kind, response_json
              FROM approvals WHERE id = ?1",
             params![id],
             row_to_approval,
@@ -886,7 +920,31 @@ fn row_to_approval(r: &Row<'_>) -> rusqlite::Result<Approval> {
         decision: r.get(10)?,
         decided_by: r.get(11)?,
         decided_at_ms: r.get(12)?,
+        kind: r
+            .get::<_, Option<String>>(13)?
+            .as_deref()
+            .and_then(ApprovalKind::from_str_loose)
+            .unwrap_or_default(),
+        response_json: r.get(14)?,
     })
+}
+
+fn validate_approval_response(response: Option<&serde_json::Value>) -> Result<Option<String>> {
+    let Some(value) = response else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Err(CoreError::Invalid(
+            "approval response must be a JSON object".to_string(),
+        ));
+    }
+    let encoded = serde_json::to_string(value)?;
+    if encoded.len() > MAX_APPROVAL_RESPONSE_BYTES {
+        return Err(CoreError::Invalid(format!(
+            "approval response exceeds {MAX_APPROVAL_RESPONSE_BYTES} bytes"
+        )));
+    }
+    Ok(Some(encoded))
 }
 
 fn row_to_file_snapshot(r: &Row<'_>) -> rusqlite::Result<FileSnapshot> {
@@ -997,6 +1055,166 @@ mod tests {
     }
 
     #[test]
+    fn approval_response_and_kind_are_atomic_and_durable() {
+        let (_dir, ledger) = temp_ledger();
+        ledger
+            .create_session("s_resp", "mock", "/tmp", "h", Some(1))
+            .unwrap();
+        let approval = NewApproval {
+            id: "apr_resp".into(),
+            session_id: "s_resp".into(),
+            ts_ms: 10,
+            expires_at_ms: 10_000,
+            tool_name: "ask_user".into(),
+            summary: "Need two answers".into(),
+            risk_reason: "Human input".into(),
+            payload_json: json!({"questions": [{"id": "a", "question": "A?"}]}).to_string(),
+            rule_name: Some("question_gate".into()),
+            kind: ApprovalKind::Question,
+        };
+        let created = ledger.create_approval(&approval).unwrap();
+        assert_eq!(created.kind, ApprovalKind::Question);
+        assert!(created.response_json.is_none());
+
+        let response = json!({
+            "version": 1,
+            "kind": "question",
+            "answers": {"a": "yes", "b": "line 1\nline 2"},
+            "feedback": {"sentiment": "accepted", "note": "ship after tests"}
+        });
+        let updated = ledger
+            .decide_approval_with_response(
+                "apr_resp",
+                "allow_once",
+                "tester",
+                false,
+                Some(&response),
+            )
+            .unwrap();
+        assert_eq!(updated.kind, ApprovalKind::Question);
+        let stored = updated.response_json.as_deref().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(stored).unwrap();
+        assert_eq!(parsed["answers"]["b"], "line 1\nline 2");
+        assert_eq!(parsed["feedback"]["note"], "ship after tests");
+
+        let reread = ledger.get_approval("apr_resp").unwrap().unwrap();
+        assert_eq!(reread.response_json.as_deref(), Some(stored));
+        assert!(matches!(
+            ledger.decide_approval_with_response(
+                "apr_resp",
+                "deny",
+                "tester",
+                false,
+                Some(&json!({"answers": {"a": "overwrite"}})),
+            ),
+            Err(CoreError::Conflict(_))
+        ));
+        let after = ledger.get_approval("apr_resp").unwrap().unwrap();
+        assert_eq!(after.response_json.as_deref(), Some(stored));
+    }
+
+    #[test]
+    fn approval_response_rejects_non_objects_and_oversized_payloads() {
+        let (_dir, ledger) = temp_ledger();
+        ledger
+            .create_session("s_bad_resp", "mock", "/tmp", "h", Some(1))
+            .unwrap();
+        for (id, kind) in [("apr_arr", ApprovalKind::Tool), ("apr_big", ApprovalKind::Plan)] {
+            ledger
+                .create_approval(&NewApproval {
+                    id: id.into(),
+                    session_id: "s_bad_resp".into(),
+                    ts_ms: 1,
+                    expires_at_ms: 10_000,
+                    tool_name: "x".into(),
+                    summary: "x".into(),
+                    risk_reason: "x".into(),
+                    payload_json: "{}".into(),
+                    rule_name: None,
+                    kind,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            ledger.decide_approval_with_response(
+                "apr_arr",
+                "allow_once",
+                "tester",
+                false,
+                Some(&json!(["not", "an", "object"])),
+            ),
+            Err(CoreError::Invalid(_))
+        ));
+        let oversized = json!({"text": "x".repeat(MAX_APPROVAL_RESPONSE_BYTES)});
+        assert!(matches!(
+            ledger.decide_approval_with_response(
+                "apr_big",
+                "allow_once",
+                "tester",
+                false,
+                Some(&oversized),
+            ),
+            Err(CoreError::Invalid(_))
+        ));
+        // Invalid submissions must leave the one-time gate pending.
+        assert_eq!(
+            ledger
+                .list_approvals(Some("s_bad_resp"), Some("pending"))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn old_approval_rows_migrate_additively_as_tool_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE approvals (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    risk_reason TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    rule_name TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    decision TEXT,
+                    decided_by TEXT,
+                    decided_at_ms INTEGER
+                );
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO approvals (
+                    id, session_id, ts_ms, expires_at_ms, tool_name, summary,
+                    risk_reason, payload_json, status
+                ) VALUES ('old', 's', 1, 2, 'shell.exec', 'legacy', 'risk', '{}', 'pending');",
+            )
+            .unwrap();
+        }
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let old = ledger.get_approval("old").unwrap().unwrap();
+        assert_eq!(old.kind, ApprovalKind::Tool);
+        assert!(old.response_json.is_none());
+        let columns = {
+            let conn = Connection::open(&path).unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(approvals)").unwrap();
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            names
+        };
+        assert!(columns.iter().any(|name| name == "kind"));
+        assert!(columns.iter().any(|name| name == "response_json"));
+    }
+
+    #[test]
     fn approvals_flow_and_conflict() {
         let (_dir, ledger) = temp_ledger();
         ledger
@@ -1012,6 +1230,7 @@ mod tests {
             risk_reason: "destructive".into(),
             payload_json: "{}".into(),
             rule_name: Some("destructive_shell_gate".into()),
+            kind: crate::ApprovalKind::Tool,
         };
         ledger.create_approval(&a).unwrap();
         assert_eq!(

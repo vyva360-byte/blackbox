@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bbox_core::{gen_id, now_ms, Ledger, NewEvent, PolicyAction};
+use bbox_core::{gen_id, now_ms, Approval, ApprovalKind, Ledger, NewEvent, PolicyAction};
 use bbox_policy::{ApprovalDecision, ApprovalManager, PolicyConfig, PolicyEngine};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -129,6 +129,59 @@ async fn wait_for_response(
             Ok(Err(broadcast::error::RecvError::Closed)) => return WaitOutcome::Closed,
             Err(_) => return WaitOutcome::Timeout,
         }
+    }
+}
+
+fn approval_response(approval: &Approval) -> Option<Value> {
+    approval
+        .response_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+}
+
+/// Build the terminal response for a typed plan/question gate. Typed gates are
+/// answered by the human and are never forwarded to the MCP tool server.
+fn typed_gate_response(id: &Value, approval: &Approval, approved: bool) -> Value {
+    let response = approval_response(approval);
+    let response_text = response
+        .as_ref()
+        .and_then(|value| serde_json::to_string_pretty(value).ok())
+        .unwrap_or_else(|| "{}".to_string());
+    let text = match (approval.kind, approved) {
+        (ApprovalKind::Plan, true) => format!("Plan approved by human.\n{response_text}"),
+        (ApprovalKind::Plan, false) => format!("Plan rejected by human.\n{response_text}"),
+        (ApprovalKind::Question, true) => {
+            format!("Human answered the questions.\n{response_text}")
+        }
+        (ApprovalKind::Question, false) => {
+            format!("Human declined the questions.\n{response_text}")
+        }
+        (ApprovalKind::Tool, _) => response_text,
+    };
+    let structured = json!({
+        "approval_id": approval.id,
+        "kind": approval.kind.as_str(),
+        "status": approval.status,
+        "decision": approval.decision,
+        "response": response,
+    });
+    if approved {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": structured,
+                "isError": false,
+            }
+        })
+    } else {
+        jsonrpc_error(
+            id,
+            ERR_APPROVAL_DENIED,
+            "BLACKBOX_APPROVAL_DENIED",
+            structured,
+        )
     }
 }
 
@@ -302,14 +355,22 @@ impl ShimContext {
         if rule.action == PolicyAction::AskHuman {
             let key = rule_name.clone().unwrap_or_else(|| tool_name.clone());
             if !self.allow_session.contains(&key) {
-                let summary = format!("{tool_name} {}", truncate_chars(&safe_args_text, 180));
-                let approval = self.approvals.request(
+                let summary = match rule.approval_kind {
+                    ApprovalKind::Plan => "Review the proposed plan".to_string(),
+                    ApprovalKind::Question => "Answer the agent's questions".to_string(),
+                    ApprovalKind::Tool => {
+                        format!("{tool_name} {}", truncate_chars(&safe_args_text, 180))
+                    }
+                };
+                let approval = self.approvals.request_typed(
                     &self.session_id,
+                    rule.approval_kind,
                     &tool_name,
                     &summary,
                     &rule.reason,
                     &safe_args_text,
                     rule_name.as_deref(),
+                    None,
                 )?;
                 approval_id = Some(approval.id.clone());
                 eprintln!(
@@ -324,6 +385,37 @@ impl ShimContext {
                     });
                 }
                 let outcome = self.approvals.wait(&approval.id).await?;
+                if approval.kind != ApprovalKind::Tool {
+                    let approved = matches!(
+                        outcome.decision,
+                        Some(ApprovalDecision::AllowOnce) | Some(ApprovalDecision::AllowSession)
+                    );
+                    let label = if approved {
+                        "approved"
+                    } else if outcome.timed_out {
+                        "timed_out"
+                    } else {
+                        "denied"
+                    };
+                    let response = approval_response(&outcome.approval).unwrap_or(Value::Null);
+                    self.log_event(
+                        NewEvent::new(self.session_id.as_str(), "tool_call")
+                            .tool_name(tool_name.clone())
+                            .decision(if approved { "allow" } else { "deny" })
+                            .payload(json!({
+                                "rule": rule_name,
+                                "reason": rule.reason,
+                                "tool": tool_name,
+                                "approval_id": approval.id,
+                                "approval_kind": approval.kind.as_str(),
+                                "outcome": label,
+                                "response": response,
+                            })),
+                    );
+                    let reply = typed_gate_response(id, &outcome.approval, approved);
+                    self.write_stdout(&reply).await?;
+                    return Ok(());
+                }
                 match outcome.decision {
                     Some(ApprovalDecision::AllowOnce) => {}
                     Some(ApprovalDecision::AllowSession) => {
@@ -634,6 +726,68 @@ pub async fn run_mcp_shim(opts: McpShimOptions) -> Result<i32, ProxyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed_approval(kind: ApprovalKind) -> Approval {
+        Approval {
+            id: "apr_typed".to_string(),
+            session_id: "s_typed".to_string(),
+            ts_ms: 1,
+            expires_at_ms: 10_000,
+            tool_name: "ask_user".to_string(),
+            summary: "Need input".to_string(),
+            risk_reason: "Human input".to_string(),
+            payload_json: "{}".to_string(),
+            rule_name: Some("question_gate".to_string()),
+            status: "approved".to_string(),
+            decision: Some("allow_once".to_string()),
+            decided_by: Some("synthetic-human".to_string()),
+            decided_at_ms: Some(2),
+            kind,
+            response_json: Some(
+                json!({
+                    "kind": kind.as_str(),
+                    "answers": {"environment": "staging"},
+                    "feedback": {"note": "No production"}
+                })
+                .to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn typed_question_response_reaches_agent_as_structured_content() {
+        let approval = typed_approval(ApprovalKind::Question);
+        let reply = typed_gate_response(&json!(41), &approval, true);
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(
+            reply["result"]["structuredContent"]["response"]["answers"]["environment"],
+            "staging"
+        );
+        assert_eq!(
+            reply["result"]["structuredContent"]["response"]["feedback"]["note"],
+            "No production"
+        );
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("staging"));
+    }
+
+    #[test]
+    fn typed_denial_is_fail_closed_and_preserves_feedback() {
+        let mut approval = typed_approval(ApprovalKind::Plan);
+        approval.status = "denied".to_string();
+        approval.decision = Some("deny".to_string());
+        let reply = typed_gate_response(&json!("req-2"), &approval, false);
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply["error"]["code"], ERR_APPROVAL_DENIED);
+        assert_eq!(reply["error"]["data"]["kind"], "plan");
+        assert_eq!(
+            reply["error"]["data"]["response"]["feedback"]["note"],
+            "No production"
+        );
+    }
 
     #[test]
     fn jsonrpc_error_shape() {

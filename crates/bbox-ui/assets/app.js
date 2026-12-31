@@ -17,6 +17,12 @@
     sessionsActiveId: null,
     allApprovals: [],
     approvalIndex: new Map(),
+    approvalAnswers: new Map(),
+    approvalFeedback: new Map(),
+    approvalErrors: new Map(),
+    approvalFilter: 'plan',
+    approvalFilterTouched: false,
+    approvalPanelSigs: { plan: '', question: '', tool: '' },
     knownPending: null,
     diff: null,
     diffError: null,
@@ -593,8 +599,337 @@
     return all.filter((a) => a.session_id === state.viewSession);
   }
 
+  function approvalKind(approval) {
+    const kind = String((approval && approval.kind) || 'tool').trim().toLowerCase();
+    return kind === 'plan' || kind === 'question' ? kind : 'tool';
+  }
+
+  function approvalKindLabel(kind) {
+    return kind === 'plan' ? 'Plan approval' : kind === 'question' ? 'Questions' : 'Tool call';
+  }
+
+  function approvalPayload(approval) {
+    const parsed = parsePayload(approval && approval.payload_json);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  }
+
+  function approvalQuestions(approval) {
+    const payload = approvalPayload(approval);
+    const source = Array.isArray(payload.questions) ? payload.questions
+      : (payload.question ? [payload.question] : []);
+    return source.filter((question) => question && typeof question === 'object').slice(0, 20);
+  }
+
+  function questionDeclaredId(question, index) {
+    const raw = question && typeof question.id === 'string' ? question.id.trim() : '';
+    return (raw || `question_${index + 1}`).slice(0, 128);
+  }
+
+  // Duplicate ids are legal in untrusted tool input; include the index so two
+  // questions never share browser state or overwrite each other's answers.
+  function questionKey(approval, index) {
+    const questions = approvalQuestions(approval);
+    const base = questionDeclaredId(questions[index], index);
+    let duplicate = false;
+    for (let i = 0; i < questions.length; i += 1) {
+      if (i !== index && questionDeclaredId(questions[i], i) === base) duplicate = true;
+    }
+    return duplicate ? `${base}#${index + 1}` : base;
+  }
+
+  function questionText(question, index) {
+    const text = question && typeof question.question === 'string' ? question.question
+      : (question && typeof question.header === 'string' ? question.header : `Question ${index + 1}`);
+    return (text.trim() || `Question ${index + 1}`).slice(0, 4000);
+  }
+
+  function questionOptions(question) {
+    if (!question || !Array.isArray(question.options)) return [];
+    return question.options.map((option) => {
+      if (typeof option === 'string') {
+        return { label: option.slice(0, 200), value: option.slice(0, 4000) };
+      }
+      if (!option || typeof option !== 'object') return null;
+      const label = String(option.label || option.value || '').trim();
+      if (!label) return null;
+      return {
+        label: label.slice(0, 200),
+        value: String(option.value == null ? label : option.value).slice(0, 4000),
+      };
+    }).filter((option) => option && option.value).slice(0, 20);
+  }
+
+  function questionAcceptsText(question) {
+    return !!(question && (question.allow_other || question.allowOther)) || questionOptions(question).length === 0;
+  }
+
+  function approvalAnswers(approval) {
+    const saved = approval && state.approvalAnswers.get(approval.id);
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  function answerFor(approval, index) {
+    const answer = approvalAnswers(approval)[questionKey(approval, index)];
+    if (!answer || typeof answer !== 'object') return { kind: '', value: '' };
+    return {
+      kind: answer.kind === 'option' || answer.kind === 'text' ? answer.kind : '',
+      value: typeof answer.value === 'string' ? answer.value : '',
+    };
+  }
+
+  function setAnswer(approval, index, kind, value) {
+    const answers = Object.assign({}, approvalAnswers(approval));
+    answers[questionKey(approval, index)] = {
+      kind: kind === 'option' ? 'option' : 'text',
+      value: String(value == null ? '' : value).slice(0, 8000),
+    };
+    state.approvalAnswers.set(approval.id, answers);
+    state.approvalErrors.delete(approval.id);
+  }
+
+  function clearAnswer(approval, index) {
+    const answers = Object.assign({}, approvalAnswers(approval));
+    delete answers[questionKey(approval, index)];
+    state.approvalAnswers.set(approval.id, answers);
+    state.approvalErrors.delete(approval.id);
+  }
+
+  function unansweredQuestions(approval) {
+    return approvalQuestions(approval).map((question, index) => ({ question, index }))
+      .filter(({ question, index }) => {
+        if (question.required === false) return false;
+        const answer = answerFor(approval, index);
+        return !answer.value.trim();
+      });
+  }
+
+  function approvalFeedback(approval) {
+    const saved = approval && state.approvalFeedback.get(approval.id);
+    return saved && typeof saved.note === 'string' ? saved.note : '';
+  }
+
+  function setApprovalFeedback(approval, note) {
+    state.approvalFeedback.set(approval.id, { note: String(note == null ? '' : note).slice(0, 4000) });
+  }
+
+  function utf8Bytes(value) {
+    const text = String(value == null ? '' : value);
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(text).length;
+    return unescape(encodeURIComponent(text)).length;
+  }
+
+  function fitUtf8(value, maxBytes) {
+    let text = String(value == null ? '' : value);
+    if (utf8Bytes(text) <= maxBytes) return text;
+    let low = 0;
+    let high = text.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (utf8Bytes(text.slice(0, mid)) <= maxBytes) low = mid;
+      else high = mid - 1;
+    }
+    return text.slice(0, low);
+  }
+
+  function responseForApproval(approval, decision) {
+    const kind = approvalKind(approval);
+    const response = {
+      version: 1,
+      kind,
+      decision,
+      recorded_at: new Date().toISOString(),
+    };
+    if (kind === 'question') {
+      const answers = {};
+      approvalQuestions(approval).forEach((question, index) => {
+        const answer = answerFor(approval, index);
+        if (answer.value.trim()) answers[questionKey(approval, index)] = answer.value;
+      });
+      response.answers = answers;
+    }
+    const note = approvalFeedback(approval).trim();
+    if (note) {
+      response.feedback = {
+        sentiment: decision === 'deny' ? 'rejected' : 'accepted',
+        note,
+      };
+    }
+    // Keep the complete envelope below the server's 32 KiB hard limit even
+    // when every answer is multibyte. Trim answers, never the decision.
+    let encoded = JSON.stringify(response);
+    if (utf8Bytes(encoded) > 30000 && response.answers) {
+      const keys = Object.keys(response.answers);
+      while (keys.length && utf8Bytes(encoded) > 30000) {
+        const key = keys.pop();
+        delete response.answers[key];
+        encoded = JSON.stringify(response);
+      }
+      while (response.feedback && utf8Bytes(encoded) > 30000) {
+        response.feedback.note = fitUtf8(response.feedback.note, Math.max(0, utf8Bytes(response.feedback.note) - 512));
+        encoded = JSON.stringify(response);
+      }
+    }
+    return response;
+  }
+
+  function approvalSummaryHtml(approval) {
+    const kind = approvalKind(approval);
+    if (kind === 'plan') {
+      const payload = approvalPayload(approval);
+      const plan = payload.plan != null ? payload.plan : payload.summary;
+      const text = typeof plan === 'string' ? plan : prettyJson(plan, '');
+      return `<div class="approval-plan"><strong>Proposed plan</strong><p>${esc(text || approval.summary || '')}</p></div>`;
+    }
+    return `<div class="approval-summary">${esc(approval.summary || '')}</div>`;
+  }
+
+  function renderQuestionHtml(approval) {
+    const questions = approvalQuestions(approval);
+    if (!questions.length) return '';
+    const errors = new Set(state.approvalErrors.get(approval.id) || []);
+    return `<div class="approval-questions" data-approval-questions="${esc(approval.id)}">
+      ${questions.map((question, index) => {
+        const key = questionKey(approval, index);
+        const text = questionText(question, index);
+        const options = questionOptions(question);
+        const answer = answerFor(approval, index);
+        const optional = question.required === false;
+        const acceptsText = questionAcceptsText(question);
+        const inputId = `aq-${approval.id}-${index}`;
+        const errorId = `aq-error-${approval.id}-${index}`;
+        const invalid = errors.has(key);
+        const optionHtml = options.length
+          ? `<div class="approval-options" role="radiogroup" aria-label="${esc(text)}">${options.map((option) => {
+              const checked = answer.kind === 'option' && option.value === answer.value;
+              return `<label class="approval-option${checked ? ' selected' : ''}">
+                <input type="radio" name="${esc(inputId)}" value="${esc(option.value)}"
+                  data-approval-answer="${esc(approval.id)}" data-question-index="${index}"
+                  data-question-key="${esc(key)}"${checked ? ' checked' : ''}
+                  ${state.busy['apr:' + approval.id] ? 'disabled' : ''}>
+                <span>${esc(option.label)}</span>
+              </label>`;
+            }).join('')}</div>`
+          : '';
+        const textHtml = acceptsText
+          ? `<label class="approval-freetext"><span>${options.length ? 'Other response' : 'Response'}</span>
+              <textarea rows="2" maxlength="8000" data-approval-text="${esc(approval.id)}"
+                data-question-index="${index}" data-question-key="${esc(key)}"
+                ${state.busy['apr:' + approval.id] ? 'disabled' : ''} placeholder="Type a response">${esc(answer.kind === 'text' ? answer.value : '')}</textarea>
+            </label>`
+          : '';
+        return `<fieldset class="approval-question" data-question-key="${esc(key)}"
+          aria-invalid="${invalid ? 'true' : 'false'}"${invalid ? ` aria-describedby="${esc(errorId)}"` : ''}>
+          <legend>${esc(text)} <span class="${optional ? 'approval-optional' : 'approval-required'}">${optional ? 'optional' : 'required'}</span></legend>
+          ${optionHtml}${textHtml}
+          <button class="btn ghost sm approval-clear" type="button" data-clear-answer="${esc(approval.id)}"
+            data-question-index="${index}" ${state.busy['apr:' + approval.id] ? 'disabled' : ''}>Clear answer</button>
+          ${invalid ? `<div class="approval-error" id="${esc(errorId)}" role="alert">Answer this required question before approving.</div>` : ''}
+        </fieldset>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function renderFeedbackHtml(approval) {
+    const kind = approvalKind(approval);
+    const label = kind === 'plan' ? 'Accept/reject feedback'
+      : kind === 'question' ? 'Additional feedback' : 'Approval note';
+    const hint = kind === 'plan'
+      ? 'Optional: explain why this plan is acceptable, unsafe, incomplete, or needs another pass.'
+      : kind === 'question'
+        ? 'Optional context to send with your answers.'
+        : 'Optional reason for this allow or deny decision.';
+    return `<label class="approval-freetext approval-feedback">
+      <span>${esc(label)} <span class="approval-optional">optional</span></span>
+      <textarea rows="2" maxlength="4000" data-approval-feedback="${esc(approval.id)}"
+        ${state.busy['apr:' + approval.id] ? 'disabled' : ''} placeholder="${esc(hint)}">${esc(approvalFeedback(approval))}</textarea>
+      <span class="approval-feedback-hint">Sent with the decision; it does not bypass policy or authority checks.</span>
+    </label>`;
+  }
+
+  function approvalActionsHtml(approval) {
+    const kind = approvalKind(approval);
+    const disabled = state.busy['apr:' + approval.id] ? ' disabled' : '';
+    if (kind === 'plan') {
+      return `<button class="btn success" type="button" data-approval-id="${esc(approval.id)}" data-decision="allow_once" data-halt="0"${disabled}>✓ Approve Plan</button>
+        <button class="btn danger" type="button" data-approval-id="${esc(approval.id)}" data-decision="deny" data-halt="0"${disabled}>✕ Reject Plan</button>`;
+    }
+    if (kind === 'question') {
+      return `<button class="btn success" type="button" data-approval-id="${esc(approval.id)}" data-decision="allow_once" data-halt="0"${disabled}>✓ Submit Answers</button>
+        <button class="btn danger" type="button" data-approval-id="${esc(approval.id)}" data-decision="deny" data-halt="0"${disabled}>✕ Decline</button>`;
+    }
+    return `<button class="btn success" type="button" data-approval-id="${esc(approval.id)}" data-decision="allow_once" data-halt="0"${disabled}>✓ Approve Once</button>
+      <button class="btn solar" type="button" data-approval-id="${esc(approval.id)}" data-decision="allow_session" data-halt="0"${disabled}>⇢ Allow Session</button>
+      <button class="btn danger" type="button" data-approval-id="${esc(approval.id)}" data-decision="deny" data-halt="1"${disabled}>✕ Deny &amp; Halt</button>`;
+  }
+
+  function approvalCardHtml(a) {
+    const kind = approvalKind(a);
+    const left = Number(a.expires_at_ms) - Date.now();
+    const urgent = left <= 30000;
+    const payloadText = prettyJson(parsePayload(a.payload_json), a.payload_json || '');
+    return `<article class="approval-card${urgent ? ' urgent' : ''}" data-approval-card="${esc(a.id)}">
+      <div class="approval-head">
+        <div>
+          <div class="approval-headline">
+            <span class="badge red">HUMAN APPROVAL REQUIRED</span>
+            <span class="badge approval-kind">${esc(approvalKindLabel(kind))}</span>
+            <span class="approval-rule">${esc(a.rule_name || 'policy_gate')}</span>
+            <span class="approval-tool">${esc(a.tool_name || 'tool')}</span>
+          </div>
+          <div class="approval-reason">${esc(a.risk_reason || 'High-risk action requires approval')}</div>
+          ${approvalSummaryHtml(a)}
+        </div>
+        <div class="approval-meta">
+          <span>${esc(a.session_id || '')}</span>
+          <span>requested ${esc(fmtTime(a.ts_ms))}</span>
+          <span class="approval-countdown${urgent ? ' urgent' : ''}" data-expires="${esc(a.expires_at_ms)}">expires in ${esc(fmtCountdown(left))}</span>
+        </div>
+      </div>
+      ${kind === 'question' ? renderQuestionHtml(a) : ''}
+      <pre class="approval-payload">${esc(payloadText)}</pre>
+      ${renderFeedbackHtml(a)}
+      <div class="approval-actions">${approvalActionsHtml(a)}</div>
+    </article>`;
+  }
+
+  function approvalPanelSignature(list) {
+    return JSON.stringify(list.map((a) => [
+      a.id, a.kind, a.status, a.expires_at_ms, a.summary, a.risk_reason,
+      a.rule_name, a.tool_name, a.payload_json,
+      state.busy['apr:' + a.id] ? 1 : 0,
+      approvalFeedback(a),
+      Array.from(state.approvalAnswers.get(a.id) ? Object.entries(approvalAnswers(a)) : []),
+      Array.from(state.approvalErrors.get(a.id) || []),
+    ]));
+  }
+
+  function syncApprovalTabs() {
+    const filter = state.approvalFilter;
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('[data-approval-filter]').forEach((tab) => {
+      const selected = tab.getAttribute('data-approval-filter') === filter;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.setAttribute('tabindex', selected ? '0' : '-1');
+      tab.classList.toggle('active', selected);
+    });
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('[data-approval-panel]').forEach((panel) => {
+      const active = panel.getAttribute('data-approval-panel') === filter;
+      panel.classList.toggle('active', active);
+      if (active) panel.removeAttribute('hidden');
+      else panel.setAttribute('hidden', '');
+    });
+  }
+
+  function setApprovalFilter(filter) {
+    if (filter !== 'plan' && filter !== 'question' && filter !== 'tool') return;
+    state.approvalFilter = filter;
+    state.approvalFilterTouched = true;
+    syncApprovalTabs();
+    renderApprovals();
+  }
+
   function renderApprovals() {
-    const wrap = $('pendingWrap');
     const history = $('approvalHistory');
     const all = state.allApprovals || [];
     const pendingAll = all.filter((a) => a.status === 'pending');
@@ -602,7 +937,7 @@
     const pending = visible.filter((a) => a.status === 'pending');
     const decided = visible
       .filter((a) => a.status !== 'pending')
-      .sort((a, b) => (Number(b.decided_at_ms) || Number(b.ts_ms) || 0) - (Number(a.decided_at_ms) || Number(a.ts_ms) || 0))
+      .sort((a, b) => (Number(b.decided_at_ms) || Number(a.decided_at_ms) || 0) - (Number(a.decided_at_ms) || Number(a.ts_ms) || 0))
       .slice(0, 12);
 
     const countEl = $('approvalsCount');
@@ -615,44 +950,43 @@
       countEl.classList.remove('hot');
     }
 
-    if (pending.length === 0) {
-      wrap.innerHTML = `<div class="empty"><strong>No pending approvals. All clear.</strong>${pendingAll.length > 0
-        ? 'Pending approvals exist for other sessions — enable “Show pending from all sessions”.'
-        : 'When an agent hits an <code>ask_human</code> rule, the call freezes here until you approve or deny it. Timeouts fail closed (deny).'}</div>`;
-    } else {
-      wrap.innerHTML = pending.map((a) => {
-        const left = Number(a.expires_at_ms) - Date.now();
-        const urgent = left <= 30000;
-        const busyKey = 'apr:' + a.id;
-        const disabled = state.busy[busyKey] ? ' disabled' : '';
-        const payloadText = prettyJson(parsePayload(a.payload_json), a.payload_json || '');
-        const decidedRule = a.rule_name || 'policy_gate';
-        return `<article class="approval-card${urgent ? ' urgent' : ''}" data-approval-card="${esc(a.id)}">
-          <div class="approval-head">
-            <div>
-              <div class="approval-headline">
-                <span class="badge red">HUMAN APPROVAL REQUIRED</span>
-                <span class="approval-rule">${esc(decidedRule)}</span>
-                <span class="approval-tool">${esc(a.tool_name || 'tool')}</span>
-              </div>
-              <div class="approval-reason">${esc(a.risk_reason || 'High-risk action requires approval')}</div>
-              <div class="approval-summary">${esc(a.summary || '')}</div>
-            </div>
-            <div class="approval-meta">
-              <span>${esc(a.session_id || '')}</span>
-              <span>requested ${esc(fmtTime(a.ts_ms))}</span>
-              <span class="approval-countdown${urgent ? ' urgent' : ''}" data-expires="${esc(a.expires_at_ms)}">expires in ${esc(fmtCountdown(left))}</span>
-            </div>
-          </div>
-          <pre class="approval-payload">${esc(payloadText)}</pre>
-          <div class="approval-actions">
-            <button class="btn success" type="button" data-approval-id="${esc(a.id)}" data-decision="allow_once" data-halt="0"${disabled}>✓ Approve Once</button>
-            <button class="btn solar" type="button" data-approval-id="${esc(a.id)}" data-decision="allow_session" data-halt="0"${disabled}>⇢ Allow Session</button>
-            <button class="btn danger" type="button" data-approval-id="${esc(a.id)}" data-decision="deny" data-halt="1"${disabled}>✕ Deny &amp; Halt</button>
-          </div>
-        </article>`;
-      }).join('');
+    const byKind = { plan: [], question: [], tool: [] };
+    pending.forEach((approval) => byKind[approvalKind(approval)].push(approval));
+    ['plan', 'question', 'tool'].forEach((kind) => {
+      const badge = typeof document.querySelector === 'function' ? document.querySelector(`[data-approval-count="${kind}"]`) : null;
+      if (badge) badge.textContent = String(byKind[kind].length);
+    });
+    if (!state.approvalFilterTouched && byKind[state.approvalFilter].length === 0) {
+      const first = ['plan', 'question', 'tool'].find((kind) => byKind[kind].length > 0);
+      if (first) state.approvalFilter = first;
     }
+    syncApprovalTabs();
+
+    const emptyText = {
+      plan: 'No plan approvals waiting. Proposed multi-step plans will appear here for review.',
+      question: 'No questions waiting. Agent questions that need your input will appear here.',
+      tool: pendingAll.length > 0
+        ? 'No tool-call approvals match this session filter.'
+        : 'When an agent hits an ask_human rule, the call freezes here until you approve or deny it. Timeouts fail closed (deny).',
+    };
+    const panels = {
+      plan: $('pendingWrap'),
+      question: $('pendingQuestions'),
+      tool: $('pendingTools'),
+    };
+    ['plan', 'question', 'tool'].forEach((kind) => {
+      const panel = panels[kind];
+      if (!panel) return;
+      const list = byKind[kind];
+      const signature = approvalPanelSignature(list);
+      if (state.approvalPanelSigs[kind] === signature) return;
+      state.approvalPanelSigs[kind] = signature;
+      const scrollTop = panel.scrollTop || 0;
+      panel.innerHTML = list.length
+        ? list.map(approvalCardHtml).join('')
+        : `<div class="empty"><strong>No pending ${kind === 'tool' ? 'tool calls' : kind === 'plan' ? 'plans' : 'questions'}.</strong>${esc(emptyText[kind])}</div>`;
+      panel.scrollTop = scrollTop;
+    });
 
     if (decided.length === 0) {
       history.innerHTML = '<div class="history-empty">No decisions recorded yet.</div>';
@@ -663,9 +997,17 @@
         const who = a.decided_by || '—';
         const when = a.decided_at_ms ? fmtDateTime(a.decided_at_ms) : fmtDateTime(a.ts_ms);
         const dec = a.decision ? ` · ${esc(a.decision)}` : '';
+        const response = parsePayload(a.response_json);
+        const note = response && response.feedback && typeof response.feedback.note === 'string'
+          ? response.feedback.note : '';
+        const answerCount = response && response.answers && typeof response.answers === 'object'
+          ? Object.keys(response.answers).length : 0;
         return `<div class="history-row">
           <div><span class="badge ${esc(cls)}">${esc(label)}</span></div>
-          <div class="history-main"><span class="mono">${esc(a.tool_name || 'tool')}</span> · rule <span class="mono">${esc(a.rule_name || '—')}</span>${dec}<div>${esc(a.risk_reason || '')}</div></div>
+          <div class="history-main"><span class="mono">${esc(a.tool_name || 'tool')}</span> · rule <span class="mono">${esc(a.rule_name || '—')}</span>${dec}<div>${esc(a.risk_reason || '')}</div>
+            ${answerCount ? `<div class="approval-response-note">${answerCount} answer${answerCount === 1 ? '' : 's'} sent to the agent.</div>` : ''}
+            ${note ? `<div class="approval-response-note">Feedback: ${esc(note)}</div>` : ''}
+          </div>
           <div class="history-meta">${esc(who)} · ${esc(when)}</div>
         </div>`;
       }).join('');
@@ -675,41 +1017,67 @@
     $('kpiPending').className = 'kpi-val ' + (pendingAll.length > 0 ? 'orange' : '');
   }
 
+  function firstMissingControl(id) {
+    const controls = typeof document.querySelectorAll === 'function'
+      ? Array.from(document.querySelectorAll('[data-question-key]')) : [];
+    const keys = state.approvalErrors.get(id) || [];
+    if (!keys.length) return null;
+    const key = keys[0];
+    return controls.find((node) => node.getAttribute('data-question-key') === key
+      && (node.tagName === 'TEXTAREA' || node.getAttribute('type') === 'radio')) || null;
+  }
+
   async function decideApproval(id, decision, halt) {
     const key = 'apr:' + id;
     if (state.busy[key]) return;
     const approval = state.approvalIndex.get(id);
+    if (!approval) {
+      toast('Approval no longer exists. Refresh and try again.', 'warn');
+      return;
+    }
+    const kind = approvalKind(approval);
+    if (decision !== 'deny' && kind === 'question') {
+      const missing = unansweredQuestions(approval).map(({ index }) => questionKey(approval, index));
+      if (missing.length) {
+        state.approvalErrors.set(id, missing);
+        renderApprovals();
+        const control = firstMissingControl(id);
+        if (control && typeof control.focus === 'function') control.focus();
+        toast(`Answer ${missing.length} required question${missing.length === 1 ? '' : 's'} before approving.`, 'warn');
+        return;
+      }
+    }
+    state.approvalErrors.delete(id);
     setBusy(key, true);
     renderApprovals();
     try {
+      const body = { decision, actor: 'web-ui', halt: !!halt, response: responseForApproval(approval, decision) };
       await api(`/api/approvals/${encodeURIComponent(id)}/decision`, {
         method: 'POST',
-        body: JSON.stringify({ decision, actor: 'web-ui', halt: !!halt }),
+        body: JSON.stringify(body),
       });
+      state.approvalAnswers.delete(id);
+      state.approvalFeedback.delete(id);
+      state.approvalErrors.delete(id);
       if (decision === 'deny') {
-        toast(halt ? 'Denied — tool call blocked and session halted.' : 'Denied — tool call blocked.', 'warn');
+        toast(halt ? 'Denied — tool call blocked and session halted.' : 'Rejected — feedback returned to the agent.', 'warn');
       } else if (decision === 'allow_session') {
         toast('Allowed for this session — matching rule will pass without prompting.');
+      } else if (kind === 'question') {
+        toast('Answers submitted — the agent can continue with your response.');
+      } else if (kind === 'plan') {
+        toast('Plan approved — the agent received your decision and feedback.');
       } else {
         toast('Approved once — the agent may continue.');
       }
     } catch (err) {
       if (err.status === 409) {
-        if (halt && approval && approval.session_id) {
-          try {
-            await api(`/api/sessions/${encodeURIComponent(approval.session_id)}/halt`, {
-              method: 'POST',
-              body: JSON.stringify({ actor: 'web-ui' }),
-            });
-            toast('Approval was already decided elsewhere — session halted instead.', 'warn');
-          } catch (err2) {
-            toast(err2.message || 'Could not halt session.', 'err');
-          }
-        } else {
-          toast('This approval was already decided by another operator or timed out.', 'warn');
-        }
+        toast('This approval was already decided by another operator or timed out. Refresh shows the recorded outcome.', 'warn');
       } else if (err.status === 404) {
         toast('Approval no longer exists.', 'warn');
+      } else if (err.status === 400 && err.code === 'INVALID_APPROVAL_RESPONSE') {
+        state.approvalErrors.set(id, []);
+        toast(err.message || 'The response is too large or invalid. Shorten your answer and try again.', 'err');
       } else {
         toast(err.message || 'Could not submit decision.', 'err');
       }
@@ -1294,6 +1662,111 @@
     };
   }
 
+  function bindApprovalGates() {
+    const tabs = typeof document.querySelectorAll === 'function'
+      ? Array.from(document.querySelectorAll('[data-approval-filter]')) : [];
+    const activate = (tab) => {
+      const filter = tab.getAttribute('data-approval-filter');
+      setApprovalFilter(filter);
+      tab.focus();
+    };
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => activate(tab));
+      tab.addEventListener('keydown', (event) => {
+        const current = tabs.indexOf(tab);
+        let next = null;
+        if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        if (next === null || current < 0 || !tabs[next]) return;
+        event.preventDefault();
+        activate(tabs[next]);
+      });
+    });
+
+    const approvalForTarget = (target, attr) => {
+      const node = target && typeof target.closest === 'function' ? target.closest(`[${attr}]`) : null;
+      if (!node) return { node: null, approval: null };
+      const id = node.getAttribute(attr);
+      return { node, approval: state.approvalIndex.get(id) || null };
+    };
+
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('[data-approval-panel]').forEach((panel) => {
+      panel.addEventListener('click', (event) => {
+        const decisionButton = event.target.closest('[data-approval-id]');
+        if (decisionButton) {
+          const id = decisionButton.getAttribute('data-approval-id');
+          const decision = decisionButton.getAttribute('data-decision');
+          const halt = decisionButton.getAttribute('data-halt') === '1';
+          decideApproval(id, decision, halt);
+          return;
+        }
+        const clear = event.target.closest('[data-clear-answer]');
+        if (!clear) return;
+        const id = clear.getAttribute('data-clear-answer');
+        const index = Number(clear.getAttribute('data-question-index'));
+        const approval = state.approvalIndex.get(id);
+        if (!approval) return;
+        clearAnswer(approval, index);
+        renderApprovals();
+        const control = typeof document.querySelector === 'function' ? document.querySelector(
+          `[data-question-key="${cssEscape(questionKey(approval, index))}"]`
+        ) : null;
+        if (control && typeof control.focus === 'function') control.focus();
+      });
+
+      panel.addEventListener('change', (event) => {
+        const radio = event.target.closest && event.target.closest('[data-approval-answer]');
+        if (!radio) return;
+        const approval = state.approvalIndex.get(radio.getAttribute('data-approval-answer'));
+        if (!approval) return;
+        const index = Number(radio.getAttribute('data-question-index'));
+        setAnswer(approval, index, 'option', radio.value);
+        const textarea = panel.querySelector(
+          `[data-approval-text="${cssEscape(approval.id)}"][data-question-index="${index}"]`
+        );
+        if (textarea) textarea.value = '';
+        // Update only the radio group's visual state; do not replace an active
+        // textarea or another control while the operator is using it.
+        panel.querySelectorAll(`[data-approval-answer="${cssEscape(approval.id)}"][data-question-index="${index}"]`)
+          .forEach((input) => {
+            const selected = input === radio;
+            input.checked = selected;
+            const label = input.closest ? input.closest('.approval-option') : null;
+            if (label) label.classList.toggle('selected', selected);
+          });
+      });
+
+      panel.addEventListener('input', (event) => {
+        const text = event.target.closest && event.target.closest('[data-approval-text]');
+        if (text) {
+          const approval = state.approvalIndex.get(text.getAttribute('data-approval-text'));
+          if (!approval) return;
+          const index = Number(text.getAttribute('data-question-index'));
+          setAnswer(approval, index, 'text', text.value);
+          panel.querySelectorAll(`[data-approval-answer="${cssEscape(approval.id)}"][data-question-index="${index}"]`)
+            .forEach((input) => {
+              input.checked = false;
+              const label = input.closest ? input.closest('.approval-option') : null;
+              if (label) label.classList.remove('selected');
+            });
+          return;
+        }
+        const feedback = event.target.closest && event.target.closest('[data-approval-feedback]');
+        if (feedback) {
+          const approval = state.approvalIndex.get(feedback.getAttribute('data-approval-feedback'));
+          if (approval) setApprovalFeedback(approval, feedback.value);
+        }
+      });
+    });
+  }
+
+  function cssEscape(value) {
+    return String(value).replace(/[\"\]]/g, '\$&');
+  }
+
   function countdownTick() {
     const nodes = document.querySelectorAll('.approval-countdown[data-expires]');
     let expired = false;
@@ -1409,14 +1882,7 @@
       renderTimeline(true);
     });
 
-    $('pendingWrap').addEventListener('click', (event) => {
-      const btn = event.target.closest('[data-approval-id]');
-      if (!btn) return;
-      const id = btn.getAttribute('data-approval-id');
-      const decision = btn.getAttribute('data-decision');
-      const halt = btn.getAttribute('data-halt') === '1';
-      decideApproval(id, decision, halt);
-    });
+    bindApprovalGates();
 
     $('allSessionsToggle').addEventListener('change', (event) => {
       state.allSessions = !!event.target.checked;

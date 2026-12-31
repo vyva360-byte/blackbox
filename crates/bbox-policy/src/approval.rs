@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bbox_core::{now_ms, Approval, CoreError, Ledger, NewApproval};
+use bbox_core::{now_ms, Approval, ApprovalKind, CoreError, Ledger, NewApproval};
 use serde::{Deserialize, Serialize};
 
 use crate::PolicyError;
@@ -136,11 +136,61 @@ impl ApprovalManager {
         )
     }
 
+    /// Persist a typed plan/question gate through an explicit producer path.
+    /// Tool approvals continue to default to `ApprovalKind::Tool`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_typed(
+        &self,
+        session_id: &str,
+        kind: ApprovalKind,
+        tool_name: &str,
+        summary: &str,
+        risk_reason: &str,
+        payload_json: &str,
+        rule_name: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Approval, PolicyError> {
+        self.request_with_timeout_inner(
+            session_id,
+            kind,
+            tool_name,
+            summary,
+            risk_reason,
+            payload_json,
+            rule_name,
+            timeout,
+        )
+    }
+
     /// Persist a new pending approval with an optional one-off timeout.
     #[allow(clippy::too_many_arguments)]
     pub fn request_with_timeout(
         &self,
         session_id: &str,
+        tool_name: &str,
+        summary: &str,
+        risk_reason: &str,
+        payload_json: &str,
+        rule_name: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Approval, PolicyError> {
+        self.request_with_timeout_inner(
+            session_id,
+            ApprovalKind::Tool,
+            tool_name,
+            summary,
+            risk_reason,
+            payload_json,
+            rule_name,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_with_timeout_inner(
+        &self,
+        session_id: &str,
+        kind: ApprovalKind,
         tool_name: &str,
         summary: &str,
         risk_reason: &str,
@@ -161,6 +211,7 @@ impl ApprovalManager {
             risk_reason: risk_reason.to_string(),
             payload_json: payload_json.to_string(),
             rule_name: rule_name.map(|r| r.to_string()),
+            kind,
         };
         Ok(self.ledger.create_approval(&approval)?)
     }

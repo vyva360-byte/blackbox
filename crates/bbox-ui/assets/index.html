@@ -176,7 +176,34 @@
         </div>
         <label class="toggle"><input type="checkbox" id="allSessionsToggle" checked /> <span>Show pending from all sessions</span></label>
       </div>
-      <div id="pendingWrap" class="approvals-wrap" aria-live="polite"></div>
+      <div class="approval-subtabs" role="tablist" aria-label="Approval categories">
+        <button class="approval-subtab active" type="button" role="tab" id="approvalTabPlan"
+          data-approval-filter="plan" aria-selected="true" aria-controls="approval-panel-plan"
+          tabindex="0">Plan <span class="subtab-count" data-approval-count="plan">0</span></button>
+        <button class="approval-subtab" type="button" role="tab" id="approvalTabQuestion"
+          data-approval-filter="question" aria-selected="false" aria-controls="approval-panel-question"
+          tabindex="-1">Questions <span class="subtab-count" data-approval-count="question">0</span></button>
+        <button class="approval-subtab" type="button" role="tab" id="approvalTabTool"
+          data-approval-filter="tool" aria-selected="false" aria-controls="approval-panel-tool"
+          tabindex="-1">Tool Calls <span class="subtab-count" data-approval-count="tool">0</span></button>
+      </div>
+      <div id="approvalPanels" class="approval-panels">
+        <div class="approval-panel active" id="approval-panel-plan" role="tabpanel"
+          aria-labelledby="approvalTabPlan" data-approval-panel="plan">
+          <div class="approval-panel-scroll approvals-wrap" id="pendingWrap"
+            data-approval-scroll="plan" aria-live="polite"></div>
+        </div>
+        <div class="approval-panel" id="approval-panel-question" role="tabpanel"
+          aria-labelledby="approvalTabQuestion" data-approval-panel="question" hidden>
+          <div class="approval-panel-scroll approvals-wrap" id="pendingQuestions"
+            data-approval-scroll="question" aria-live="polite"></div>
+        </div>
+        <div class="approval-panel" id="approval-panel-tool" role="tabpanel"
+          aria-labelledby="approvalTabTool" data-approval-panel="tool" hidden>
+          <div class="approval-panel-scroll approvals-wrap" id="pendingTools"
+            data-approval-scroll="tool" aria-live="polite"></div>
+        </div>
+      </div>
       <h3 class="subhead">Recent decisions</h3>
       <div id="approvalHistory" class="history-list"></div>
     </section>

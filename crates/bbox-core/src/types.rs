@@ -6,7 +6,48 @@ use serde_json::Value;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Schema version stored in ledger metadata.
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
+
+/// Maximum serialized size of the optional human response stored with an
+/// approval decision. This is a defensive bound, not a policy decision.
+pub const MAX_APPROVAL_RESPONSE_BYTES: usize = 32 * 1024;
+
+/// Trusted classification for an approval gate. Values are written by the
+/// approval producer, never inferred by the browser from tool arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Tool,
+    Plan,
+    Question,
+}
+
+impl ApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalKind::Tool => "tool",
+            ApprovalKind::Plan => "plan",
+            ApprovalKind::Question => "question",
+        }
+    }
+
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "tool" | "tool_call" | "approval" => Some(ApprovalKind::Tool),
+            "plan" | "plan_approval" | "plan_review" => Some(ApprovalKind::Plan),
+            "question" | "questions" | "question_response" | "parallel_questions" => {
+                Some(ApprovalKind::Question)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Default for ApprovalKind {
+    fn default() -> Self {
+        ApprovalKind::Tool
+    }
+}
 
 /// A local BLACKBOX session identifier (e.g. `s_1a2b3c4d5e6f`).
 pub type SessionId = String;
@@ -187,6 +228,12 @@ pub struct Approval {
     pub decision: Option<String>,
     pub decided_by: Option<String>,
     pub decided_at_ms: Option<i64>,
+    /// Trusted approval category written by the producer.
+    #[serde(default)]
+    pub kind: ApprovalKind,
+    /// Optional structured human response (answers / accept-reject feedback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json: Option<String>,
 }
 
 impl Approval {
@@ -207,6 +254,8 @@ pub struct NewApproval {
     pub risk_reason: String,
     pub payload_json: String,
     pub rule_name: Option<String>,
+    /// Trusted classification; defaults to a tool gate.
+    pub kind: ApprovalKind,
 }
 
 /// Result of verifying a session's hash chain.

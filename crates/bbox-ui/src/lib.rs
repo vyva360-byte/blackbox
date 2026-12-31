@@ -16,7 +16,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use bbox_core::{gen_id, Approval, CoreError, Session, VERSION};
+use bbox_core::{
+    gen_id, Approval, CoreError, Session, MAX_APPROVAL_RESPONSE_BYTES, VERSION,
+};
 use bbox_policy::ApprovalDecision;
 use bbox_proxy::{proxy_router, ProxyState};
 use bbox_snapshot::{RewindReport, SessionDiff, SnapshotEngine, SnapshotError};
@@ -643,6 +645,10 @@ struct DecisionBody {
     actor: Option<String>,
     #[serde(default)]
     halt: Option<bool>,
+    /// Optional structured human response. It is stored atomically with the
+    /// decision and returned to the waiting agent; it never overrides policy.
+    #[serde(default)]
+    response: Option<Value>,
 }
 
 async fn api_decide_approval(
@@ -662,13 +668,36 @@ async fn api_decide_approval(
     })?;
     let actor = request.actor.unwrap_or_else(|| "web-ui".to_string());
     let halt = request.halt.unwrap_or(false);
+    let response = match request.response {
+        Some(value) if !value.is_object() => {
+            return Err(ApiError::bad_request(
+                "INVALID_APPROVAL_RESPONSE",
+                "Approval response must be a JSON object.",
+            ));
+        }
+        Some(value) => {
+            let encoded = serde_json::to_vec(&value).map_err(|err| {
+                ApiError::bad_request("INVALID_APPROVAL_RESPONSE", err.to_string())
+            })?;
+            if encoded.len() > MAX_APPROVAL_RESPONSE_BYTES {
+                return Err(ApiError::bad_request(
+                    "INVALID_APPROVAL_RESPONSE",
+                    format!(
+                        "Approval response exceeds {MAX_APPROVAL_RESPONSE_BYTES} bytes"
+                    ),
+                ));
+            }
+            Some(value)
+        }
+        None => None,
+    };
     let updated = state
         .ledger
-        .decide_approval(&id, decision.as_str(), &actor, halt)
+        .decide_approval_with_response(&id, decision.as_str(), &actor, halt, response.as_ref())
         .map_err(|err| match err {
             CoreError::NotFound(msg) => ApiError::not_found("APPROVAL_NOT_FOUND", msg),
             CoreError::Conflict(msg) => ApiError::conflict("APPROVAL_ALREADY_DECIDED", msg),
-            CoreError::Invalid(msg) => ApiError::bad_request("INVALID_DECISION", msg),
+            CoreError::Invalid(msg) => ApiError::bad_request("INVALID_APPROVAL_RESPONSE", msg),
             other => ApiError::internal(other.to_string()),
         })?;
     state.publish("approval_decided", json!({ "approval": updated }));

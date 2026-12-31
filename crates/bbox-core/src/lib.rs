@@ -19,6 +19,7 @@ pub use home::{bbox_home, blobs_dir, ensure_home, ledger_path, rewound_dir, sess
 pub use ledger::{Ledger, SessionStats};
 pub use pricing::{PricingEntry, PricingTable};
 pub use types::{
-    Approval, ChainStatus, CostBreakdown, EventRecord, FileSnapshot, FileVersion, NewApproval,
-    NewEvent, PolicyAction, Session, SessionId, UsageSource, SCHEMA_VERSION, VERSION,
+    Approval, ApprovalKind, ChainStatus, CostBreakdown, EventRecord, FileSnapshot, FileVersion,
+    NewApproval, NewEvent, PolicyAction, Session, SessionId, UsageSource,
+    MAX_APPROVAL_RESPONSE_BYTES, SCHEMA_VERSION, VERSION,
 };

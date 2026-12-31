@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bbox_core::{sha256_hex, CoreError, Ledger, PolicyAction};
+use bbox_core::{sha256_hex, ApprovalKind, CoreError, Ledger, PolicyAction};
 use bbox_policy::*;
 use serde_json::{json, Value};
 
@@ -223,6 +223,7 @@ fn invalid_policies_are_rejected() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Block,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: None,
     });
@@ -238,6 +239,7 @@ fn invalid_policies_are_rejected() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Block,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: None,
     };
@@ -256,6 +258,7 @@ fn invalid_policies_are_rejected() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Block,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: None,
     });
@@ -271,6 +274,7 @@ fn invalid_policies_are_rejected() {
         path_outside_workspace: None,
         methods: Some(vec![]),
         action: PolicyAction::AskHuman,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: None,
     });
@@ -567,6 +571,7 @@ fn evaluate_call_with_dlp_combines_rules_and_redaction() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Redact,
+        approval_kind: ApprovalKind::Tool,
         reason: Some("env file write".into()),
         message: None,
     });
@@ -1168,6 +1173,7 @@ fn first_matching_rule_wins_and_allow_rules_can_precede() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Allow,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: Some("build dir cleanup is safe".into()),
     });
@@ -1180,6 +1186,7 @@ fn first_matching_rule_wins_and_allow_rules_can_precede() {
         path_outside_workspace: None,
         methods: None,
         action: PolicyAction::Block,
+        approval_kind: ApprovalKind::Tool,
         reason: None,
         message: None,
     });
@@ -1505,6 +1512,52 @@ fn fixture_runner_reports_mismatches_and_rejects_empty() {
     )
     .unwrap();
     assert!(report.passed, "{report:?}");
+}
+
+#[tokio::test]
+async fn typed_approval_round_trips_kind_and_waits_for_human_response() {
+    let fx = approval_fixture();
+    let manager = ApprovalManager::new(fx.ledger.clone(), Duration::from_secs(5))
+        .with_poll_interval(Duration::from_millis(10));
+    let request = manager
+        .request_typed(
+            "s_appr",
+            ApprovalKind::Question,
+            "ask_user",
+            "Which environment?",
+            "Human answer required",
+            r#"{"questions":[{"id":"env","question":"Environment?"}]}"#,
+            Some("question_gate"),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(request.kind, ApprovalKind::Question);
+
+    let ledger = fx.ledger.clone();
+    let id = request.id.clone();
+    let decider = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ledger
+            .decide_approval_with_response(
+                &id,
+                "allow_once",
+                "synthetic-human",
+                false,
+                Some(&json!({
+                    "kind": "question",
+                    "answers": {"env": "staging"},
+                    "feedback": {"note": "no production"}
+                })),
+            )
+            .unwrap();
+    });
+    let outcome = manager.wait(&request.id).await.unwrap();
+    decider.await.unwrap();
+    assert_eq!(outcome.approval.kind, ApprovalKind::Question);
+    let response = outcome.approval.response_json.as_deref().unwrap();
+    let value: Value = serde_json::from_str(response).unwrap();
+    assert_eq!(value["answers"]["env"], "staging");
+    assert_eq!(value["feedback"]["note"], "no production");
 }
 
 #[tokio::test]

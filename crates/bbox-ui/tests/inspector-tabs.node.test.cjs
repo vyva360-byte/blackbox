@@ -18,7 +18,7 @@ function attrsOf(tag) {
   for (const match of tag.matchAll(/([:\w-]+)="([^"]*)"/g)) attrs[match[1]] = match[2];
   return attrs;
 }
-const tabTags = [...html.matchAll(/<button\b[^>]*\brole="tab"[^>]*>/g)].map(match => attrsOf(match[0]));
+const tabTags = [...html.matchAll(/<button\b[^>]*\bdata-tab=\"[^\"]*\"[^>]*>/g)].map(match => attrsOf(match[0]));
 assert.equal(tabTags.length, 4);
 assert.deepEqual(tabTags.map(attrs => attrs['data-tab']), ['timeline', 'approvals', 'diff', 'sessions']);
 

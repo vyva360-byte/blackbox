@@ -112,6 +112,7 @@ fn pending_approval(id: &str, ledger: &Ledger, session_id: &str) -> Approval {
             risk_reason: "Destructive or irreversible shell command".to_string(),
             payload_json: "{\"command\":\"rm -rf ./sandbox-prod\"}".to_string(),
             rule_name: Some("destructive_shell_gate".to_string()),
+            kind: bbox_core::ApprovalKind::Tool,
         })
         .unwrap()
 }

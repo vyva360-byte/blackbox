@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use bbox_core::{sha256_hex, PolicyAction, PricingEntry, PricingTable};
+use bbox_core::{sha256_hex, ApprovalKind, PolicyAction, PricingEntry, PricingTable};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,6 +126,10 @@ pub struct Rule {
     #[serde(default)]
     pub methods: Option<Vec<String>>,
     pub action: PolicyAction,
+    /// Trusted gate category for this rule. Only policy authors set this;
+    /// tool payloads never determine whether a gate is a plan or question.
+    #[serde(default)]
+    pub approval_kind: ApprovalKind,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
@@ -270,6 +274,11 @@ impl PolicyConfig {
                     "duplicate rule name `{name}`"
                 )));
             }
+            if rule.approval_kind != ApprovalKind::Tool && rule.action != PolicyAction::AskHuman {
+                return Err(PolicyError::Invalid(format!(
+                    "rule `{name}` may set approval_kind only with action ask_human"
+                )));
+            }
             let mut matchers = 0usize;
             if let Some(tool) = &rule.tool_name {
                 if split_list(tool).is_empty() {
@@ -338,6 +347,7 @@ pub struct RuleDecision {
     pub action: PolicyAction,
     pub rule_name: Option<String>,
     pub reason: String,
+    pub approval_kind: ApprovalKind,
 }
 
 /// Result of evaluating a tool call including DLP redaction.
@@ -374,6 +384,7 @@ struct CompiledRule {
     path_outside_workspace: Option<bool>,
     methods: Option<Vec<String>>,
     action: PolicyAction,
+    approval_kind: ApprovalKind,
     reason: String,
 }
 
@@ -411,6 +422,7 @@ impl CompiledRule {
                     .collect()
             }),
             action: rule.action,
+            approval_kind: rule.approval_kind,
             reason,
         })
     }
@@ -690,6 +702,7 @@ impl PolicyEngine {
                     action: rule.action,
                     rule_name: Some(rule.name.clone()),
                     reason: rule.reason.clone(),
+                    approval_kind: rule.approval_kind,
                 };
             }
         }
@@ -697,6 +710,7 @@ impl PolicyEngine {
             action: PolicyAction::Allow,
             rule_name: None,
             reason: "default allow".to_string(),
+            approval_kind: ApprovalKind::Tool,
         }
     }
 
@@ -1068,6 +1082,38 @@ mod tests {
     }
 
     #[test]
+    fn trusted_approval_kind_is_policy_authored() {
+        let cfg = PolicyConfig::from_yaml_str(
+            "rules:\n  - name: ask_questions\n    tool_name: ask_user\n    action: ask_human\n    approval_kind: question\n    reason: Human answer required\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.rules[0].approval_kind, ApprovalKind::Question);
+        let engine = PolicyEngine::new(cfg, "/tmp/ws").unwrap();
+        let decision = engine.evaluate_tool_call("ask_user", &serde_json::json!({}));
+        assert_eq!(decision.action, PolicyAction::AskHuman);
+        assert_eq!(decision.approval_kind, ApprovalKind::Question);
+
+        let mut invalid = PolicyConfig::default();
+        invalid.rules.push(Rule {
+            name: "invalid_kind".into(),
+            tool_name: Some("shell.*".into()),
+            command_regex: None,
+            path_glob: None,
+            domain_glob: None,
+            path_outside_workspace: None,
+            methods: None,
+            action: PolicyAction::Block,
+            approval_kind: ApprovalKind::Plan,
+            reason: None,
+            message: None,
+        });
+        assert!(matches!(
+            invalid.validate(),
+            Err(PolicyError::Invalid(message)) if message.contains("approval_kind")
+        ));
+    }
+
+    #[test]
     fn validation_rejects_bad_rules() {
         let mut cfg = PolicyConfig::default();
         cfg.rules.push(Rule {
@@ -1079,6 +1125,7 @@ mod tests {
             path_outside_workspace: None,
             methods: None,
             action: PolicyAction::Block,
+            approval_kind: ApprovalKind::Tool,
             reason: None,
             message: None,
         });
@@ -1094,6 +1141,7 @@ mod tests {
             path_outside_workspace: None,
             methods: None,
             action: PolicyAction::Block,
+            approval_kind: ApprovalKind::Tool,
             reason: None,
             message: None,
         });

@@ -5,7 +5,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
-use bbox_core::NewEvent;
+use bbox_core::{ApprovalKind, NewEvent};
 use bbox_policy::PolicyConfig;
 use bbox_proxy::{ProxyState, RuntimeOptions};
 use bbox_snapshot::SnapshotEngine;
@@ -363,6 +363,95 @@ async fn approval_decision_flow() {
     let bytes = read_body(resp).await;
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "BLACKBOX_SESSION_HALTED");
+}
+
+#[tokio::test]
+async fn approval_response_round_trips_and_typed_kind_is_exposed() {
+    let ctx = setup();
+    let plan = ctx
+        .state
+        .approvals
+        .request_typed(
+            &ctx.state.session_id,
+            ApprovalKind::Plan,
+            "plan_review",
+            "Review the release plan",
+            "Plan approval required",
+            r#"{"plan":"1. Test\n2. Stage\n3. Verify"}"#,
+            Some("release_plan_review"),
+            None,
+        )
+        .expect("typed plan approval");
+    assert_eq!(plan.kind, ApprovalKind::Plan);
+
+    let response = json!({
+        "version": 1,
+        "kind": "plan",
+        "decision": "allow_once",
+        "feedback": {"sentiment": "accepted", "note": "Proceed only after managed tests."}
+    });
+    let (status, value) = post_json(
+        &ctx.router,
+        &format!("/api/approvals/{}/decision", plan.id),
+        json!({"decision": "allow_once", "actor": "synthetic-human", "response": response}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["kind"], "plan");
+    let stored: Value = serde_json::from_str(value["response_json"].as_str().unwrap()).unwrap();
+    assert_eq!(stored["feedback"]["note"], "Proceed only after managed tests.");
+
+    let (status, value) = get_json(&ctx.router, "/api/approvals").await;
+    assert_eq!(status, StatusCode::OK);
+    let row = &value["approvals"][0];
+    assert_eq!(row["kind"], "plan");
+    let reread: Value = serde_json::from_str(row["response_json"].as_str().unwrap()).unwrap();
+    assert_eq!(reread["feedback"]["sentiment"], "accepted");
+}
+
+#[tokio::test]
+async fn invalid_or_oversized_responses_leave_gate_pending() {
+    let ctx = setup();
+    for (index, kind) in [ApprovalKind::Question, ApprovalKind::Plan]
+        .into_iter()
+        .enumerate()
+    {
+        let gate = ctx
+            .state
+            .approvals
+            .request_typed(
+                &ctx.state.session_id,
+                kind,
+                "synthetic",
+                "Synthetic gate",
+                "Synthetic reason",
+                "{}",
+                Some("synthetic_rule"),
+                None,
+            )
+            .expect("typed approval");
+        let body = if index == 0 {
+            json!({"decision": "allow_once", "response": ["not", "an", "object"]})
+        } else {
+            json!({"decision": "allow_once", "response": {"text": "x".repeat(40 * 1024)}})
+        };
+        let (status, value) = post_json(
+            &ctx.router,
+            &format!("/api/approvals/{}/decision", gate.id),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "INVALID_APPROVAL_RESPONSE");
+        let after = ctx
+            .state
+            .ledger
+            .get_approval(&gate.id)
+            .unwrap()
+            .unwrap();
+        assert!(after.is_pending());
+        assert!(after.response_json.is_none());
+    }
 }
 
 #[tokio::test]
