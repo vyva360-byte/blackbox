@@ -1164,6 +1164,7 @@
       const active = btn.getAttribute('data-tab') === tab;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('tabindex', active ? '0' : '-1');
     });
     document.querySelectorAll('.view').forEach((view) => {
       view.classList.toggle('active', view.id === 'view-' + tab);
@@ -1265,6 +1266,19 @@
   function bind() {
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => setTab(btn.getAttribute('data-tab')));
+      btn.addEventListener('keydown', (event) => {
+        const tabs = Array.from(document.querySelectorAll('.tab'));
+        const current = tabs.indexOf(btn);
+        let next = null;
+        if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        if (next === null || current < 0 || !tabs[next]) return;
+        event.preventDefault();
+        setTab(tabs[next].getAttribute('data-tab'));
+        tabs[next].focus();
+      });
     });
 
     $('refreshBtn').addEventListener('click', () => {

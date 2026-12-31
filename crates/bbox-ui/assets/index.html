@@ -98,10 +98,10 @@
     </section>
 
     <nav class="tabs" role="tablist" aria-label="Inspector views">
-      <button class="tab active" role="tab" id="tabTimeline" data-tab="timeline" aria-selected="true" aria-controls="view-timeline">Live Timeline</button>
-      <button class="tab" role="tab" id="tabApprovals" data-tab="approvals" aria-selected="false" aria-controls="view-approvals">Approvals <span class="tab-count hidden" id="approvalsCount">0</span></button>
-      <button class="tab" role="tab" id="tabDiff" data-tab="diff" aria-selected="false" aria-controls="view-diff">Diff &amp; Rewind</button>
-      <button class="tab" role="tab" id="tabSessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions">Sessions</button>
+      <button class="tab active" role="tab" id="tabTimeline" data-tab="timeline" aria-selected="true" aria-controls="view-timeline" tabindex="0">Live Timeline</button>
+      <button class="tab" role="tab" id="tabApprovals" data-tab="approvals" aria-selected="false" aria-controls="view-approvals" tabindex="-1">Approvals <span class="tab-count hidden" id="approvalsCount">0</span></button>
+      <button class="tab" role="tab" id="tabDiff" data-tab="diff" aria-selected="false" aria-controls="view-diff" tabindex="-1">Diff &amp; Rewind</button>
+      <button class="tab" role="tab" id="tabSessions" data-tab="sessions" aria-selected="false" aria-controls="view-sessions" tabindex="-1">Sessions</button>
       <div class="tabs-right">
         <span class="conn" id="connState" title="Live event stream connection"><span class="conn-dot" aria-hidden="true"></span><span id="connText">connecting</span></span>
         <button class="btn ghost sm" id="refreshBtn" type="button" title="Refresh all data now">↻ Refresh</button>
