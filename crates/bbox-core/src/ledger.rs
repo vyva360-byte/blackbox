@@ -665,7 +665,6 @@ impl Ledger {
                 )))
             }
         };
-        let response_json = validate_approval_response(response)?;
         let new_status = if decision_norm == "deny" {
             "denied"
         } else {
@@ -681,6 +680,9 @@ impl Ledger {
                 existing.status
             )));
         }
+        // Validate only after the one-time gate check so an unknown/decided
+        // approval still returns the correct 404/409 and never changes state.
+        let response_json = validate_approval_response(response)?;
         let ts = now_ms();
         tx.execute(
             "UPDATE approvals

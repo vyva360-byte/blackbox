@@ -133,10 +133,23 @@ async fn wait_for_response(
 }
 
 fn approval_response(approval: &Approval) -> Option<Value> {
-    approval
-        .response_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    approval.response_json.as_deref().and_then(|raw| {
+        // A response is advisory, but malformed persisted data must not crash
+        // the waiting gate or turn into an approved action.
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(|value| value.is_object())
+    })
+}
+
+fn typed_gate_response_for(id: &Value, approval: &Approval) -> Value {
+    let approved = matches!(
+        approval.decision.as_deref(),
+        Some("allow_once" | "allow_session")
+    ) && approval.status == "approved"
+        && approval.decided_by.as_deref() != Some("timeout-fail-open")
+        && approval.decided_by.as_deref() != Some("timeout");
+    typed_gate_response(id, approval, approved)
 }
 
 /// Build the terminal response for a typed plan/question gate. Typed gates are
@@ -362,13 +375,23 @@ impl ShimContext {
                         format!("{tool_name} {}", truncate_chars(&safe_args_text, 180))
                     }
                 };
+                // Typed gates need their structured questions/plan, not the
+                // display-truncated tool summary. Keep the redacted JSON value
+                // intact so the browser can actually render the requested
+                // answers. The UI/API still enforce the response limit.
+                let typed_payload = if rule.approval_kind == ApprovalKind::Tool {
+                    safe_args_text.clone()
+                } else {
+                    serde_json::to_string(&safe_args_value)
+                        .unwrap_or_else(|_| safe_args_text.clone())
+                };
                 let approval = self.approvals.request_typed(
                     &self.session_id,
                     rule.approval_kind,
                     &tool_name,
                     &summary,
                     &rule.reason,
-                    &safe_args_text,
+                    &typed_payload,
                     rule_name.as_deref(),
                     None,
                 )?;
@@ -386,10 +409,14 @@ impl ShimContext {
                 }
                 let outcome = self.approvals.wait(&approval.id).await?;
                 if approval.kind != ApprovalKind::Tool {
-                    let approved = matches!(
-                        outcome.decision,
-                        Some(ApprovalDecision::AllowOnce) | Some(ApprovalDecision::AllowSession)
-                    );
+                    let human_decision = !outcome.timed_out
+                        && outcome.approval.decided_by.as_deref() != Some("timeout-fail-open")
+                        && outcome.approval.decided_by.as_deref() != Some("timeout");
+                    let approved = human_decision
+                        && matches!(
+                            outcome.decision,
+                            Some(ApprovalDecision::AllowOnce) | Some(ApprovalDecision::AllowSession)
+                        );
                     let label = if approved {
                         "approved"
                     } else if outcome.timed_out {
@@ -412,7 +439,7 @@ impl ShimContext {
                                 "response": response,
                             })),
                     );
-                    let reply = typed_gate_response(id, &outcome.approval, approved);
+                    let reply = typed_gate_response_for(id, &outcome.approval);
                     self.write_stdout(&reply).await?;
                     return Ok(());
                 }
@@ -772,6 +799,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("staging"));
+    }
+
+    #[test]
+    fn typed_timeout_fail_open_is_not_a_typed_approval() {
+        let mut approval = typed_approval(ApprovalKind::Question);
+        approval.status = "approved".to_string();
+        approval.decision = Some("allow_once".to_string());
+        approval.decided_by = Some("timeout-fail-open".to_string());
+        approval.response_json = None;
+        let reply = typed_gate_response_for(&json!(99), &approval);
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply["error"]["code"], ERR_APPROVAL_DENIED);
+        assert_eq!(reply["error"]["data"]["status"], "approved");
     }
 
     #[test]

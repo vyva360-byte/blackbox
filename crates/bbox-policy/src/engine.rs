@@ -128,7 +128,9 @@ pub struct Rule {
     pub action: PolicyAction,
     /// Trusted gate category for this rule. Only policy authors set this;
     /// tool payloads never determine whether a gate is a plan or question.
-    #[serde(default)]
+    /// Omitted from serialization when it is a normal tool gate so existing
+    /// policy hashes remain stable.
+    #[serde(default, skip_serializing_if = "ApprovalKind::is_tool")]
     pub approval_kind: ApprovalKind,
     #[serde(default)]
     pub reason: Option<String>,

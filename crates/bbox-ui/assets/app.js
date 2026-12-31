@@ -796,6 +796,8 @@
                 <input type="radio" name="${esc(inputId)}" value="${esc(option.value)}"
                   data-approval-answer="${esc(approval.id)}" data-question-index="${index}"
                   data-question-key="${esc(key)}"${checked ? ' checked' : ''}
+                  aria-required="${optional ? 'false' : 'true'}" aria-invalid="${invalid ? 'true' : 'false'}"
+                  ${invalid ? `aria-describedby="${esc(errorId)}"` : ''}
                   ${state.busy['apr:' + approval.id] ? 'disabled' : ''}>
                 <span>${esc(option.label)}</span>
               </label>`;
@@ -803,8 +805,10 @@
           : '';
         const textHtml = acceptsText
           ? `<label class="approval-freetext"><span>${options.length ? 'Other response' : 'Response'}</span>
-              <textarea rows="2" maxlength="8000" data-approval-text="${esc(approval.id)}"
+              <textarea rows="2" maxlength="4000" data-approval-text="${esc(approval.id)}"
                 data-question-index="${index}" data-question-key="${esc(key)}"
+                aria-required="${optional ? 'false' : 'true'}" aria-invalid="${invalid ? 'true' : 'false'}"
+                ${invalid ? `aria-describedby="${esc(errorId)}"` : ''}
                 ${state.busy['apr:' + approval.id] ? 'disabled' : ''} placeholder="Type a response">${esc(answer.kind === 'text' ? answer.value : '')}</textarea>
             </label>`
           : '';
@@ -831,7 +835,7 @@
         : 'Optional reason for this allow or deny decision.';
     return `<label class="approval-freetext approval-feedback">
       <span>${esc(label)} <span class="approval-optional">optional</span></span>
-      <textarea rows="2" maxlength="4000" data-approval-feedback="${esc(approval.id)}"
+      <textarea rows="2" maxlength="2000" data-approval-feedback="${esc(approval.id)}"
         ${state.busy['apr:' + approval.id] ? 'disabled' : ''} placeholder="${esc(hint)}">${esc(approvalFeedback(approval))}</textarea>
       <span class="approval-feedback-hint">Sent with the decision; it does not bypass policy or authority checks.</span>
     </label>`;
@@ -1022,7 +1026,9 @@
     const keys = state.approvalErrors.get(id) || [];
     if (!keys.length) return null;
     const key = keys[0];
+    const approval = state.approvalIndex.get(id);
     return controls.find((node) => node.getAttribute('data-question-key') === key
+      && node.closest(`[data-approval-card="${cssEscape(id)}"]`)
       && (node.tagName === 'TEXTAREA' || node.getAttribute('type') === 'radio')) || null;
   }
 
@@ -1716,9 +1722,13 @@
         if (!approval) return;
         clearAnswer(approval, index);
         renderApprovals();
-        const control = typeof document.querySelector === 'function' ? document.querySelector(
-          `[data-question-key="${cssEscape(questionKey(approval, index))}"]`
-        ) : null;
+        const key = questionKey(approval, index);
+        const control = typeof document.querySelectorAll === 'function'
+          ? Array.from(document.querySelectorAll('[data-question-key]')).find((node) =>
+              node.getAttribute('data-question-key') === key
+              && node.closest(`[data-approval-card="${cssEscape(approval.id)}"]`)
+              && (node.tagName === 'TEXTAREA' || node.getAttribute('type') === 'radio'))
+          : null;
         if (control && typeof control.focus === 'function') control.focus();
       });
 

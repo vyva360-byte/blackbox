@@ -301,12 +301,17 @@ test('required questions block approval and focus the first missing control; den
   const optional = new Element({ 'data-question-key': 'optional', type: 'radio' });
   const first = new Element({ 'data-question-key': 'first', type: 'radio' });
   const second = new Element({ 'data-question-key': 'second', type: 'radio' });
+  const card = new Element({ 'data-approval-card': q.id });
+  for (const control of [optional, first, second]) {
+    control.closest = selector => selector === `[data-approval-card="${q.id}"]` ? card : null;
+  }
   f.setQuestionControls([optional, first, second]);
   await f.api.decideApproval(q.id, 'allow_once', false);
   assert.equal(f.fetchCalls.filter(call => call.url.endsWith('/decision')).length, 0);
   assert.deepEqual(json(f.state.approvalErrors.get(q.id)), ['first', 'second']);
   assert.equal(first.focused, true);
   assert.equal(optional.focused, false);
+  assert.match(f.get('pendingQuestions').innerHTML, /aria-required="true"/);
   assert.match(f.get('pendingQuestions').innerHTML, /role="alert"/);
   await f.api.decideApproval(q.id, 'deny', false);
   const denied = f.fetchCalls.find(call => call.url.endsWith('/decision'));

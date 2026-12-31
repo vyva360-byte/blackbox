@@ -31,6 +31,10 @@ impl ApprovalKind {
         }
     }
 
+    pub fn is_tool(&self) -> bool {
+        matches!(self, ApprovalKind::Tool)
+    }
+
     pub fn from_str_loose(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "tool" | "tool_call" | "approval" => Some(ApprovalKind::Tool),
