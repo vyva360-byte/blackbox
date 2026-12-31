@@ -28,6 +28,7 @@
     rewindEpoch: 0,
     rewindPhase: null,
     rewindResult: null,
+    rewindError: null,
     expandedEvents: new Set(),
     filter: 'all',
     timelineQuery: '',
@@ -771,6 +772,8 @@
     const panel = $('rewindPanel');
     const rollbackBtn = $('rollbackBtn');
     const diff = state.diff;
+    if (rollbackBtn) rollbackBtn.disabled = !!state.busy['rewind'] ||
+      !!(state.rewindError && state.rewindError.phase === 'commit');
 
     if (state.diffLoading && !diff) {
       statsEl.innerHTML = '';
@@ -845,8 +848,9 @@
       </section>`;
     }).join('');
 
-    if (rollbackBtn) rollbackBtn.disabled = !!state.busy['rewind'];
-    if (panel && !state.rewindPlan && !state.rewindResult) panel.classList.add('hidden');
+    if (rollbackBtn) rollbackBtn.disabled = !!state.busy['rewind'] ||
+      !!(state.rewindError && state.rewindError.phase === 'commit');
+    if (panel && !state.rewindPlan && !state.rewindResult && !state.rewindError) panel.classList.add('hidden');
   }
 
   // A preview is consent for one session and step, not whichever tab is
@@ -882,17 +886,41 @@
     state.rewindPlan = null;
     state.rewindContext = null;
     state.rewindResult = null;
+    state.rewindError = null;
     renderRewindPanel();
   }
 
   function renderRewindPanel() {
     const panel = $('rewindPanel');
     if (!panel) return;
-    if (!state.rewindPlan && !state.rewindResult) {
+    const announce = (urgent) => {
+      panel.setAttribute('role', urgent ? 'alert' : 'status');
+      panel.setAttribute('aria-live', urgent ? 'assertive' : 'polite');
+      panel.setAttribute('aria-atomic', 'true');
+    };
+    if (!state.rewindPlan && !state.rewindResult && !state.rewindError) {
       panel.className = 'rewind-panel hidden';
       panel.innerHTML = '';
       return;
     }
+    if (state.rewindError) {
+      const failure = state.rewindError;
+      const commit = failure.phase === 'commit';
+      announce(true);
+      panel.className = 'rewind-panel broken';
+      panel.innerHTML = `
+        <div class="rewind-title">${commit ? '⚠ Rollback result needs review' : '⚠ Rollback preview failed'} <span class="badge red">${commit ? 'REVIEW REQUIRED' : 'NO CONFIRMATION'}</span></div>
+        <div class="rewind-sub">${commit
+          ? 'The rollback did not return a verified result. The workspace may have changed. Review the session timeline and workspace before continuing. The previous plan was consumed and will not be replayed.'
+          : 'No rollback was confirmed. Review the error and create a fresh preview before any confirmation.'}</div>
+        <div class="rewind-sub">Session <span class="mono">${esc(failure.sessionId)}</span> · ${failure.step === null ? 'session baseline' : 'step ' + esc(failure.step)}. <strong>Details:</strong> ${esc(failure.message)}</div>
+        <div class="rewind-actions">
+          ${commit ? '' : '<button class="btn ghost sm" type="button" data-rewind-action="retry-preview">↻ Create Fresh Preview</button>'}
+          <button class="btn ghost sm" type="button" data-rewind-action="dismiss">Dismiss</button>
+        </div>`;
+      return;
+    }
+    announce(false);
     if (state.rewindResult) {
       const r = state.rewindResult;
       const clean = !!r.workspace_clean;
@@ -970,6 +998,10 @@
 
   async function startDryRun() {
     if (!state.viewSession || state.busy['rewind']) return;
+    if (state.rewindError && state.rewindError.phase === 'commit') {
+      toast('Review the previous rollback result before creating another preview.', 'warn');
+      return;
+    }
     invalidateRewind();
     const target = rewindTarget();
     setBusy('rewind', true);
@@ -991,7 +1023,15 @@
       const panel = $('rewindPanel');
       if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err) {
-      if (sameRewindTarget(target)) toast(err.message || 'Could not build rollback plan.', 'err');
+      if (sameRewindTarget(target)) {
+        state.rewindError = {
+          phase: 'preview',
+          sessionId: target.sessionId,
+          step: target.step,
+          message: err.message || 'Could not build rollback plan.',
+        };
+        toast(state.rewindError.message, 'err');
+      }
     } finally {
       state.rewindPhase = null;
       setBusy('rewind', false);
@@ -1002,6 +1042,10 @@
 
   async function confirmRewind() {
     if (state.busy['rewind']) return;
+    if (state.rewindError && state.rewindError.phase === 'commit') {
+      toast('Review the previous rollback result before trying again.', 'warn');
+      return;
+    }
     const target = state.rewindContext;
     const plan = state.rewindPlan;
     if (!sameRewindTarget(target) || !validRewindReport(plan, target, true) ||
@@ -1044,7 +1088,15 @@
         await loadDiff(true);
       }
     } catch (err) {
-      toast(err.message || 'Rollback failed. Review the original session before trying again.', 'err');
+      if (sameRewindTarget(target)) {
+        state.rewindError = {
+          phase: 'commit',
+          sessionId: target.sessionId,
+          step: target.step,
+          message: err.message || 'Rollback failed. Review the original session before trying again.',
+        };
+        toast(state.rewindError.message, 'err');
+      }
       renderRewindPanel();
     } finally {
       state.rewindPhase = null;
@@ -1394,7 +1446,12 @@
       const action = btn.getAttribute('data-rewind-action');
       if (action === 'confirm') confirmRewind();
       else if (action === 'cancel') invalidateRewind();
-      else if (action === 'dismiss') { state.rewindResult = null; renderRewindPanel(); }
+      else if (action === 'retry-preview') startDryRun();
+      else if (action === 'dismiss') {
+        state.rewindResult = null;
+        state.rewindError = null;
+        renderRewindPanel();
+      }
     });
 
     document.addEventListener('keydown', (event) => {

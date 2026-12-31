@@ -21,6 +21,7 @@ function fixture(){
   constructor(){this.listeners={};this.textContent='';this.innerHTML='';this.value='';this.style={};this.classList={add(){},remove(){},toggle(){}};}
   addEventListener(k,f){this.listeners[k]=f;} setAttribute(){} removeAttribute(){} appendChild(){} scrollIntoView(){}
   fire(k,event={target:this}){return this.listeners[k]?.(event);}
+  attrs={};setAttribute(k,v){this.attrs[k]=String(v);}
  }
  const get=id=>{if(!nodes.has(id))nodes.set(id,new Elem());return nodes.get(id);};
  const document={readyState:'loading',getElementById:get,addEventListener(){},querySelectorAll(){return [];},createElement(){return new Elem();}};
@@ -98,4 +99,57 @@ test('old backend preview without a valid single-use receipt cannot authorize a 
   const c=f.confirmRewind();await drain();if(f.pending.length>1)finish(f,1,result('s_A'));await c;
   assert.equal(f.writes().length,0);
  }
+});
+
+test('preview failure is persistent, announced, and retry starts only a fresh dry run',async()=>{
+ const f=fixture();let p=f.startDryRun();
+ f.pending[0].resolve({ok:false,text:async()=>'preview unavailable'});await p;
+ assert.equal(f.state.rewindPlan,null);assert.equal(f.state.rewindError.phase,'preview');
+ assert.equal(f.get('rewindPanel').attrs.role,'alert');
+ assert.equal(f.get('rewindPanel').attrs['aria-live'],'assertive');
+ assert.match(f.get('rewindPanel').innerHTML,/No rollback was confirmed/);
+ assert.match(f.get('rewindPanel').innerHTML,/data-rewind-action="retry-preview"/);
+ assert.doesNotMatch(f.get('rewindPanel').innerHTML,/data-rewind-action="confirm"/);
+ assert.equal(f.writes().length,0);
+ p=f.startDryRun();await drain();assert.equal(f.pending.length,2);
+ assert.equal(f.state.rewindError,null);assert.equal(f.writes().length,0);
+ finish(f,1,plan('s_A'));await p;
+ assert.equal(f.state.rewindError,null);assert.match(f.get('rewindPanel').innerHTML,/Confirm Atomic Rollback/);
+ assert.equal(f.writes().length,0);
+});
+
+test('commit failure cannot be replayed and renders an announced review state',async()=>{
+ const f=fixture();let p=f.startDryRun();finish(f,0,plan('s_A'));await p;
+ p=f.confirmRewind();await drain();assert.equal(f.writes().length,1);
+ f.pending[1].resolve({ok:false,text:async()=>'connection lost'});await p;
+ assert.equal(f.state.rewindPlan,null);assert.equal(f.state.rewindResult,null);
+ assert.equal(f.state.rewindError.phase,'commit');
+ assert.equal(f.get('rewindPanel').attrs.role,'alert');
+ assert.match(f.get('rewindPanel').innerHTML,/workspace may have changed/);
+ assert.match(f.get('rewindPanel').innerHTML,/will not be replayed/);
+ assert.doesNotMatch(f.get('rewindPanel').innerHTML,/data-rewind-action="confirm"/);
+ assert.doesNotMatch(f.get('rewindPanel').innerHTML,/data-rewind-action="retry-preview"/);
+ assert.equal(f.get('rollbackBtn').disabled,true);
+ const c=f.confirmRewind();await drain();assert.equal(f.writes().length,1);
+ const preview=f.startDryRun();await drain();
+ assert.equal(f.writes().length,1);
+ assert.equal(f.calls.filter(c=>c.url.endsWith('/rewind')).length,2);
+ assert.equal(f.state.rewindError.phase,'commit');
+});
+
+test('late commit failure from an earlier session does not contaminate the current view',async()=>{
+ const f=fixture();let p=f.startDryRun();finish(f,0,plan('s_A'));await p;
+ p=f.confirmRewind();await drain();f.selectSession('s_B');
+ f.pending[1].resolve({ok:false,text:async()=>'old connection lost'});await p;
+ assert.equal(f.state.rewindError,null);
+ assert.doesNotMatch(f.get('rewindPanel').innerHTML,/Rollback result needs review/);
+});
+
+test('dismiss clears the error without issuing another request',async()=>{
+ const f=fixture();const p=f.startDryRun();
+ f.pending[0].resolve({ok:false,text:async()=>'preview unavailable'});await p;
+ assert.match(f.get('rewindPanel').innerHTML,/data-rewind-action="dismiss"/);
+ f.get('rewindPanel').fire('click',{target:{closest(){return {getAttribute(){return 'dismiss';}};}}});
+ assert.equal(f.state.rewindError,null);assert.match(f.get('rewindPanel').className,/hidden/);
+ assert.equal(f.calls.filter(c=>c.url.endsWith('/rewind')).length,1);
 });
