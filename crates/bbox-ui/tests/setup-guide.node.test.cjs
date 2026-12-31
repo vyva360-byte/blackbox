@@ -13,26 +13,29 @@ const read = (name) => process.env.BLACKBOX_SETUP_BASELINE
 const source = read('app.js');
 const html = read('index.html');
 const entry = "  if (document.readyState === 'loading')";
-const exposed = source.replace(entry, "  globalThis.setupTest = { state, renderTimeline, bind, setupCommand: typeof setupCommand === 'function' ? setupCommand : null, setupEvidence: typeof setupEvidence === 'function' ? setupEvidence : null };\n" + entry);
+const exposed = source.replace(entry, "  globalThis.setupTest = { state, renderTimeline, bind, setupCommand: typeof setupCommand === 'function' ? setupCommand : null, setupEvidence: typeof setupEvidence === 'function' ? setupEvidence : null, setupProgressModel: typeof setupProgressModel === 'function' ? setupProgressModel : null };\n" + entry);
 
 class Element {
   constructor() {
     this.listeners = {}; this.textContent = ''; this.innerHTML = ''; this.value = ''; this.open = false;
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.classList = { add() {}, remove() {}, toggle() {} }; this.attrs = {}; this.disabled = false;
   }
   addEventListener(name,fn) { this.listeners[name]=fn; }
-  setAttribute() {}
+  getAttribute(name) { return this.attrs[name] ?? null; }
+  setAttribute(name,value) { this.attrs[name]=String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
   fire(name) { this.listeners[name]?.({target:this}); }
 }
 function fixture() {
   const nodes=new Map(), calls=[];
   const get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
   const document={readyState:'loading',getElementById:get,addEventListener(){},querySelectorAll(){return [];}};
-  const ctx={document,fetch(){calls.push(1);throw Error('Network forbidden');}};
+  const copied=[];
+  const ctx={document,fetch(){calls.push(1);throw Error('Network forbidden');},navigator:{clipboard:{async writeText(value){copied.push(value);}}}};
   vm.runInNewContext(exposed,ctx);
-  const {state,renderTimeline,bind,setupCommand,setupEvidence}=ctx.setupTest;
+  const {state,renderTimeline,bind,setupCommand,setupEvidence,setupProgressModel}=ctx.setupTest;
   get('setupHarness').value='opencode';bind();
-  return {state,renderTimeline,setupCommand,setupEvidence,get,calls};
+  return {state,renderTimeline,setupCommand,setupEvidence,setupProgressModel,get,calls,copied};
 }
 const detail=(id,events)=>({session:{id},events});
 test('guide is accessible and clearly manual, local first check does not claim provider success',()=>{
@@ -92,4 +95,65 @@ test('selected session switch clears stale route evidence before next detail, no
   f.state.viewSession='other';f.renderTimeline(true);
   assert.equal(f.get('setupEvidence').textContent,'No matching session data loaded. Connection is not verified.');
   assert.match(f.get('timelineEmpty').innerHTML,/Loading selected session/);assert.equal(f.calls.length,0);
+});
+
+test('copy uses only the fixed allowlisted command and no fetch or shell execution',async()=>{
+  const f=fixture();
+  assert.equal(f.get('copySetupCommand').disabled,false);
+  f.get('copySetupCommand').fire('click');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.copied,['bbox wrap --port 0 --policy balanced --budget 5.00 -- opencode']);
+  assert.equal(f.calls.length,0);
+  f.get('setupHarness').value='manual';f.get('setupHarness').fire('change');
+  assert.equal(f.get('copySetupCommand').disabled,true);
+  assert.equal(f.get('copySetupCommand').textContent,'Command unavailable');
+  f.get('copySetupCommand').fire('click');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.copied,['bbox wrap --port 0 --policy balanced --budget 5.00 -- opencode']);
+  assert.equal(f.calls.length,0);
+});
+
+test('clipboard denial reports failure instead of success',async()=>{
+  const nodes=new Map();
+  const get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+  const document={readyState:'loading',getElementById:get,addEventListener(){},querySelectorAll(){return [];}};
+  const ctx={document,fetch(){throw Error('Network forbidden');},navigator:{clipboard:{async writeText(){throw Error('denied');}}}};
+  vm.runInNewContext(exposed,ctx);
+  get('setupHarness').value='opencode';ctx.setupTest.bind();
+  get('copySetupCommand').fire('click');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('copySetupCommand').textContent,'Copy failed — select the command');
+  assert.equal(get('copySetupCommand').getAttribute('data-copied'),null);
+});
+
+test('progress states never claim recording before matching evidence',()=>{
+  const f=fixture();
+  assert.ok(f.setupProgressModel);
+  let m=f.setupProgressModel(f.setupEvidence(null,'selected'),true);
+  assert.equal(m.phase,'unverified');assert.equal(m.complete,false);
+  assert.match(f.get('setupProgressDetail').textContent,/not a verified connection/i);
+  m=f.setupProgressModel(f.setupEvidence(detail('selected',[]),'selected'),false);
+  assert.equal(m.phase,'waiting');assert.equal(m.complete,false);
+  m=f.setupProgressModel(f.setupEvidence(detail('selected',[{kind:'llm_call'}]),'selected'),false);
+  assert.equal(m.phase,'llm');assert.equal(m.complete,false);
+  assert.match(m.detail,/No provider success is inferred/i);
+  m=f.setupProgressModel(f.setupEvidence(detail('selected',[{kind:'tool_blocked'}]),'selected'),false);
+  assert.equal(m.phase,'tool');assert.equal(m.complete,false);
+  m=f.setupProgressModel(f.setupEvidence(detail('selected',[{kind:'approval'}]),'selected'),false);
+  assert.equal(m.phase,'other');assert.equal(m.complete,false);
+  m=f.setupProgressModel(f.setupEvidence(detail('selected',[{kind:'llm_blocked'},{kind:'tool_call'}]),'selected'),false);
+  assert.equal(m.phase,'complete');assert.equal(m.complete,true);
+  assert.match(m.detail,/does not prove provider success/i);
+});
+
+test('rendered progress and evidence expose matching routes only',()=>{
+  const f=fixture();f.state.viewSession='selected';f.state.loadedOnce=true;
+  f.state.sessionsLoad='ready';f.state.activeSessionId='selected';f.state.sessionsActiveId='selected';
+  f.state.sessions=[{session:{id:'selected'},events_count:2}];f.state.detailFresh=true;
+  f.state.detail=detail('selected',[{seq:1,kind:'llm_call',decision:'allow',payload_json:'{}'},{seq:2,kind:'tool_call',decision:'allow',payload_json:'{}'}]);
+  f.renderTimeline(true);
+  assert.equal(f.get('setupProgress').textContent,'Recording verified for both routes');
+  assert.match(f.get('setupEvidence').textContent,/LLM route event observed.*MCP tool event observed/);
+  assert.match(f.get('setupProgressDetail').textContent,/does not prove provider success/i);
+  assert.equal(f.calls.length,0);
 });

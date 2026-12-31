@@ -19,7 +19,7 @@ function fixture(){
  const nodes=new Map(),calls=[],pending=[];
  class Elem {
   constructor(){this.listeners={};this.textContent='';this.innerHTML='';this.value='';this.style={};this.classList={add(){},remove(){},toggle(){}};}
-  addEventListener(k,f){this.listeners[k]=f;} setAttribute(){} appendChild(){} scrollIntoView(){}
+  addEventListener(k,f){this.listeners[k]=f;} setAttribute(){} removeAttribute(){} appendChild(){} scrollIntoView(){}
   fire(k,event={target:this}){return this.listeners[k]?.(event);}
  }
  const get=id=>{if(!nodes.has(id))nodes.set(id,new Elem());return nodes.get(id);};

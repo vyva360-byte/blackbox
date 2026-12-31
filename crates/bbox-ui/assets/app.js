@@ -365,30 +365,94 @@
     };
   }
 
-  // Fixed examples only; never interpolate arbitrary executables or arguments.
+  // Fixed allowlisted examples only; never interpolate arbitrary executables
+  // or arguments. Copy only the exact command currently shown by the guide.
   const SETUP_HARNESSES = new Set(['opencode', 'claude', 'codex', 'grok', 'hermes', 'openclaw', 'deepseek-harness']);
+  const SETUP_UNKNOWN = 'No automatic command. Run bbox wrap --help and consult your client configuration.';
 
   function setupCommand(harness) {
     return SETUP_HARNESSES.has(harness)
       ? 'bbox wrap --port 0 --policy balanced --budget 5.00 -- ' + harness
-      : 'No automatic command. Run bbox wrap --help and consult your client configuration.';
+      : SETUP_UNKNOWN;
   }
 
   function setupEvidence(detail, sessionId) {
     if (!sessionId || !detail || !detail.session || detail.session.id !== sessionId || !Array.isArray(detail.events)) {
-      return { loaded: false, count: 0, llm: false, tool: false };
+      return { loaded: false, count: 0, llm: false, tool: false, step: 0, complete: false };
     }
     const events = detail.events;
+    const llm = events.some((e) => e && (e.kind === 'llm_call' || e.kind === 'llm_blocked'));
+    const tool = events.some((e) => e && (e.kind === 'tool_call' || e.kind === 'tool_blocked'));
     return {
-      loaded: true, count: events.length,
-      llm: events.some((e) => e && (e.kind === 'llm_call' || e.kind === 'llm_blocked')),
-      tool: events.some((e) => e && (e.kind === 'tool_call' || e.kind === 'tool_blocked')),
+      loaded: true,
+      count: events.length,
+      llm,
+      tool,
+      step: events.length === 0 ? 1 : llm ? 2 : 1,
+      complete: llm && tool,
     };
+  }
+
+  function setupProgressModel(evidence, emptyLedger) {
+    if (!evidence.loaded) {
+      return {
+        phase: 'unverified',
+        headline: emptyLedger ? 'Start your first wrapped session' : 'Session evidence unavailable',
+        detail: emptyLedger
+          ? 'No sessions are recorded yet. Copy the fixed example below, run it yourself, then open the Inspector printed by that wrapped session.'
+          : 'Load a matching session before making any recording claim. This is not a verified connection.',
+        complete: false,
+      };
+    }
+    if (evidence.count === 0) {
+      return {
+        phase: 'waiting',
+        headline: 'Waiting for the first recorded event',
+        detail: 'The selected session is empty. Run your harmless harness action, then select this session again if its event does not appear automatically.',
+        complete: false,
+      };
+    }
+    if (evidence.llm && evidence.tool) {
+      return {
+        phase: 'complete',
+        headline: 'Recording verified for both routes',
+        detail: 'This session contains matching LLM and MCP tool route events. That does not prove provider success, complete traffic coverage, or that every MCP server is wrapped.',
+        complete: true,
+      };
+    }
+    if (evidence.llm) {
+      return {
+        phase: 'llm',
+        headline: 'LLM route recorded — MCP tool route not yet observed',
+        detail: 'The selected session has an LLM route event. If you use MCP tools, route a test server through bbox mcp-shim and perform a harmless tool call. No provider success is inferred.',
+        complete: false,
+      };
+    }
+    if (evidence.tool) {
+      return {
+        phase: 'tool',
+        headline: 'MCP tool route recorded — LLM route not yet observed',
+        detail: 'The selected session has a tool route event. Perform a harmless model action through the wrapped harness to verify the LLM route. No provider success is inferred.',
+        complete: false,
+      };
+    }
+    return {
+      phase: 'other',
+      headline: 'Session activity recorded — routes not yet verified',
+      detail: 'This session has events, but no LLM or MCP tool route event was found. Confirm your client actually routes through the wrapped harness.',
+      complete: false,
+    };
+  }
+
+  function setupProgress(evidence, emptyLedger) {
+    return setupProgressModel(evidence, emptyLedger).headline;
   }
 
   function renderSetupGuide() {
     const guide = $('setupGuide');
     if (!guide) return;
+    const harness = $('setupHarness');
+    const copy = $('copySetupCommand');
     const evidence = setupEvidence(state.detail, state.viewSession);
     const emptyLedger = !state.viewSession && !state.activeSessionId && !state.sessionsActiveId &&
       state.sessionsLoad === 'ready' && state.sessions.length === 0;
@@ -409,8 +473,22 @@
     } else if (emptyLedger) {
       message = 'No recorded sessions in the local ledger. Follow the connection guide to get started.';
     }
+    const model = setupProgressModel(evidence, emptyLedger);
+    const progress = $('setupProgress');
+    if (progress && progress.textContent !== model.headline) progress.textContent = model.headline;
+    const progressDetail = $('setupProgressDetail');
+    if (progressDetail && progressDetail.textContent !== model.detail) progressDetail.textContent = model.detail;
     const status = $('setupEvidence');
     if (status.textContent !== message) status.textContent = message;
+    if (copy && harness) {
+      const allowed = SETUP_HARNESSES.has(harness.value);
+      copy.disabled = !allowed;
+      copy.textContent = allowed ? 'Copy command' : 'Command unavailable';
+      copy.setAttribute('aria-label', allowed
+        ? 'Copy the fixed ' + harness.value + ' example command'
+        : 'No automatic command to copy for manual setup');
+      if (!allowed) copy.removeAttribute('data-copied');
+    }
     if ((emptyLedger || firstActiveEmpty) && !state.setupGuideOffered) {
       state.setupGuideOffered = true;
       guide.open = true;
@@ -1206,7 +1284,30 @@
     });
 
     if ($('setupGuide')) {
-      $('setupHarness').addEventListener('change', updateSetupCommand);
+      $('setupHarness').addEventListener('change', () => {
+        updateSetupCommand();
+        renderSetupGuide();
+      });
+      const copy = $('copySetupCommand');
+      const harness = $('setupHarness');
+      if (copy && harness) {
+        copy.addEventListener('click', async () => {
+          const selectedHarness = harness.value;
+          if (!SETUP_HARNESSES.has(selectedHarness)) return;
+          const command = setupCommand(selectedHarness);
+          try {
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+              throw new Error('Clipboard API unavailable');
+            }
+            await navigator.clipboard.writeText(command);
+            copy.textContent = 'Copied';
+            copy.setAttribute('data-copied', 'true');
+          } catch (_) {
+            copy.textContent = 'Copy failed — select the command';
+            copy.removeAttribute('data-copied');
+          }
+        });
+      }
       updateSetupCommand();
       renderSetupGuide();
     }

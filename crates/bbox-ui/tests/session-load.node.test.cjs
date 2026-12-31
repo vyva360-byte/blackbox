@@ -21,6 +21,7 @@ class Element {
   }
   addEventListener(name, fn) { this.listeners[name] = fn; }
   setAttribute() {}
+  removeAttribute() {}
 }
 function fixture() {
   const nodes = new Map(), calls = [];

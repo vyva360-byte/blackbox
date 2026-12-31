@@ -582,7 +582,11 @@ a:hover { text-decoration: underline; }
 .setup-guide strong { color: var(--text); }
 .setup-guide label { display: block; margin-top: 6px; font-weight: 600; }
 .setup-guide select { max-width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; background: var(--void); color: var(--text); }
-.setup-command { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; margin: 7px 0; background: var(--void); color: var(--text); border-radius: 6px; user-select: text; }
+.setup-command-row { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; }
+.setup-command { flex: 1 1 320px; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; margin: 7px 0; background: var(--void); color: var(--text); border-radius: 6px; user-select: text; }
+.setup-command-row .btn { margin: 7px 0; }
+.setup-progress { margin-top: 8px; padding: 10px 12px; border-left: 3px solid var(--line-3); background: var(--panel-2); border-radius: 0 8px 8px 0; }
+.setup-progress-title { margin: 0 0 4px; color: var(--text); font-weight: 700; }
 .setup-evidence { font-weight: 600; color: var(--text); }
 
 .timeline-search { display: grid; gap: 6px; margin-bottom: 12px; }

@@ -13,9 +13,10 @@
       cargo build --locked -p bbox-cli
       bbox --version  (and checks `bbox --help` lists the core subcommands)
 
-    With -WithSmoke it also runs the runtime gates against an isolated temporary BBOX_HOME:
-    policy fixture replay, doctor --verify-chain --audit-egress, ui --headless-smoke and
-    proxy --dry-run-smoke. With -Release the build/version/smoke steps use the release binary.
+    The embedded Inspector JavaScript regression tests always run. With -WithSmoke
+    the gate also runs policy fixture replay, doctor --verify-chain --audit-egress,
+    ui --headless-smoke and proxy --dry-run-smoke. With -Release the build/version/
+    smoke steps use the release binary.
 
     Exits 0 only when every step passes. Works on Windows PowerShell 7, Linux and macOS.
 
@@ -60,11 +61,12 @@ Assert-Tool 'cargo' 'Install the Rust toolchain from https://rustup.rs and open 
 if (-not $SkipDeny) {
     Assert-Tool 'cargo-deny' 'Install it with: cargo install cargo-deny --locked'
 }
-if ($WithSmoke -and -not (Get-Command 'node' -ErrorAction SilentlyContinue)) {
-    Write-Host '[warn] node was not found on PATH; the demo/bench helpers need Node.js 18+.' -ForegroundColor Yellow
-}
+Assert-Tool 'node' 'Install Node.js 18+ from https://nodejs.org and open a new shell.'
 
 $cargo = (Get-Command 'cargo').Source
+$node = (Get-Command 'node').Source
+$inspectorTests = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'crates/bbox-ui/tests') -Filter '*.node.test.cjs' | Sort-Object Name)
+if ($inspectorTests.Count -eq 0) { throw 'No embedded Inspector JavaScript regression tests were found.' }
 $started = [DateTime]::UtcNow
 $coreSubcommands = @('wrap', 'proxy', 'log', 'diff', 'rewind', 'policy', 'ui', 'doctor')
 
@@ -80,6 +82,20 @@ try {
     Write-Step 'Workspace tests' 'cargo test --workspace'
     & $cargo test --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace failed (exit $LASTEXITCODE)." }
+
+    foreach ($testFile in $inspectorTests) {
+        Write-Step ('Inspector JavaScript syntax: ' + $testFile.Name) ('node --check ' + $testFile.Name)
+        & $node --check $testFile.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Inspector test syntax failed: $($testFile.Name) (exit $LASTEXITCODE)." }
+    }
+    Write-Step 'Embedded Inspector JavaScript regressions' 'node --test crates/bbox-ui/tests/*.node.test.cjs'
+    $inspectorOutput = (& $node --test ($inspectorTests.FullName) 2>&1 | Out-String)
+    Write-Host $inspectorOutput
+    if ($LASTEXITCODE -ne 0) { throw "Inspector JavaScript tests failed (exit $LASTEXITCODE)." }
+    if ($inspectorOutput -notmatch '(?m)^# fail 0\s*$' -or $inspectorOutput -notmatch '(?m)^# pass ([1-9]\d*)\s*$') {
+        throw 'Inspector JavaScript test output did not prove a nonzero passing count with zero failures.'
+    }
+    $inspectorPassed = [int]$Matches[1]
 
     if (-not $SkipDeny) {
         Write-Step 'License audit' 'cargo deny check licenses'
@@ -157,8 +173,8 @@ try {
 
     $elapsed = [Math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 1)
     Write-Host ''
-    Write-Host ("PASS: BLACKBOX verification gate completed in {0}s (fmt, clippy, tests{1}, build, bbox {2}{3})." -f `
-            $elapsed, $(if ($SkipDeny) { '' } else { ', licenses' }), $versionOut.Replace('bbox ', ''), $(if ($WithSmoke) { ', runtime smoke' } else { '' })) -ForegroundColor Green
+    Write-Host ("PASS: BLACKBOX verification gate completed in {0}s (fmt, clippy, tests{1}, inspector {3}, build, bbox {2}{4})." -f `
+            $elapsed, $(if ($SkipDeny) { '' } else { ', licenses' }), $versionOut.Replace('bbox ', ''), $inspectorPassed, $(if ($WithSmoke) { ', runtime smoke' } else { '' })) -ForegroundColor Green
     exit 0
 }
 catch {

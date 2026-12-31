@@ -23,6 +23,7 @@ class Element {
   addEventListener(name, fn) { this.listeners[name] = fn; }
   getAttribute(name) { return this.attrs[name] ?? null; }
   setAttribute(name, value) { this.attrs[name] = value; }
+  removeAttribute(name) { delete this.attrs[name]; }
   fire(name, event = {}) { this.listeners[name]?.({ target: this, ...event }); }
   focus() { this.focused = true; }
 }
