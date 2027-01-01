@@ -23,6 +23,8 @@
     approvalFilter: 'plan',
     approvalFilterTouched: false,
     approvalPanelSigs: { plan: '', question: '', tool: '' },
+    lastSessionSig: '',
+    restoreSessionFocusId: null,
     knownPending: null,
     diff: null,
     diffError: null,
@@ -512,6 +514,46 @@
     $('setupCommand').textContent = setupCommand($('setupHarness').value);
   }
 
+  function exportCommand() {
+    const candidate = String(state.viewSession || '');
+    const session = /^s_[A-Za-z0-9_-]{1,64}$/.test(candidate) ? candidate : 'latest';
+    return 'bbox export --session ' + session + ' --include-events --out blackbox-session.json';
+  }
+
+  function renderExportGuide() {
+    const command = $('exportCommand');
+    if (command) command.textContent = exportCommand();
+  }
+
+
+  // A stable signature for exactly the rendered inputs. Payload toggles update
+  // this after changing local state so the next poll does not rebuild the
+  // timeline and steal focus from the button the operator just used.
+  function timelineRenderSignature(events, filtered, terms, awaitingDetail, sessionsUnavailable) {
+    return [
+      state.viewSession || '',
+      state.filter,
+      terms.join(' '),
+      awaitingDetail,
+      sessionsUnavailable,
+      events.length,
+      filtered.map((e) => `${e.seq}:${e.decision}:${e.redacted_count}:${e.cost_usd}:${e.tokens_in}:${e.tokens_out}`).join(','),
+      Array.from(state.expandedEvents).sort().join(','),
+    ].join('|');
+  }
+
+  function currentTimelineSignature() {
+    const detail = state.detail;
+    const currentDetail = detail && detail.session && detail.session.id === state.viewSession;
+    const sessionsUnavailable = !state.viewSession && state.sessionsLoad === 'unavailable';
+    const awaitingDetail = (!state.viewSession && state.sessionsLoad === 'loading') ||
+      Boolean(state.viewSession && !currentDetail);
+    const events = currentDetail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
+    const terms = state.timelineQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = events.filter((ev) => passesFilter(ev) && matchesTimelineQuery(ev, terms));
+    return timelineRenderSignature(events, filtered, terms, awaitingDetail, sessionsUnavailable);
+  }
+
   function renderTimeline(force) {
     const list = $('timelineList');
     const empty = $('timelineEmpty');
@@ -529,16 +571,7 @@
       : awaitingDetail ? 'Waiting for session data'
         : `Showing ${fmtInt(filtered.length)} of ${fmtInt(events.length)} events`;
     if (count.textContent !== countText) count.textContent = countText;
-    const sig = [
-      state.viewSession || '',
-      state.filter,
-      terms.join(' '),
-      awaitingDetail,
-      sessionsUnavailable,
-      events.length,
-      filtered.map((e) => `${e.seq}:${e.decision}:${e.redacted_count}:${e.cost_usd}:${e.tokens_in}:${e.tokens_out}`).join(','),
-      Array.from(state.expandedEvents).sort().join(','),
-    ].join('|');
+    const sig = timelineRenderSignature(events, filtered, terms, awaitingDetail, sessionsUnavailable);
     if (!force && sig === state.lastTimelineSig) return;
     state.lastTimelineSig = sig;
 
@@ -586,10 +619,13 @@
             <span class="badge ${esc(v.decClass)}">${esc(v.decLabel)}</span>
             <span class="event-title">${esc(v.title)}</span>
             ${v.chips.join('')}
-            <button class="event-toggle" type="button" data-toggle-seq="${esc(ev.seq)}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? 'Hide payload' : 'Payload'}</button>
+            <button class="event-toggle" type="button" data-toggle-seq="${esc(ev.seq)}"
+              aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="event-payload-${esc(ev.seq)}"
+              aria-label="${expanded ? 'Hide' : 'Show'} payload for event ${esc(padSeq(ev.seq))}">${expanded ? 'Hide payload' : 'Payload'}</button>
           </div>
           ${subHtml}
-          <pre class="event-payload${expanded ? '' : ' hidden'}">${esc(payloadText)}</pre>
+          <pre class="event-payload${expanded ? '' : ' hidden'}" id="event-payload-${esc(ev.seq)}"
+            role="region" aria-label="Payload for event ${esc(padSeq(ev.seq))}"${expanded ? '' : ' hidden'}>${esc(payloadText)}</pre>
         </div>
         <div class="event-hash" title="event hash: ${esc(ev.event_hash || '')}">${esc(hash || '—')}</div>
       </article>`;
@@ -1104,23 +1140,34 @@
   // ------------------------------------------------------------------
   function renderSessions() {
     const list = $('sessionsList');
+    renderExportGuide();
     const sessions = state.sessions || [];
     if (state.sessionsLoad === 'loading') {
+      state.lastSessionSig = '';
       list.innerHTML = '<div class="empty" role="status"><strong>Loading sessions…</strong>Waiting for the local ledger.</div>';
       return;
     }
     const unavailable = state.sessionsLoad === 'unavailable';
     if (unavailable && sessions.length === 0) {
+      state.lastSessionSig = '';
       list.innerHTML = '<div class="empty" role="status"><strong>Session list unavailable.</strong>Use Refresh to retry. If this continues, check the local BLACKBOX server.</div>';
       return;
     }
     if (sessions.length === 0) {
+      state.lastSessionSig = '';
       list.innerHTML = '<div class="empty"><strong>No sessions in this ledger yet.</strong>Run <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or <code>bbox proxy</code> to create the first flight-recorder session.</div>';
       return;
     }
     const notice = unavailable
       ? '<div class="empty" role="status"><strong>Session list unavailable.</strong>Showing last loaded sessions. Use Refresh to retry.</div>'
       : '';
+    const signature = JSON.stringify([state.viewSession || '', state.activeSessionId || '',
+      state.sessionsLoad, sessions]);
+    if (signature === state.lastSessionSig) return;
+    const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+    const focusedSession = active && typeof active.getAttribute === 'function'
+      ? active.getAttribute('data-session-id') : null;
+    state.lastSessionSig = signature;
     list.innerHTML = notice + sessions.map((entry) => {
       const s = entry.session || {};
       const selected = s.id === state.viewSession;
@@ -1139,6 +1186,13 @@
         <div class="session-cell"><div class="kpi-label">LLM / Tools</div><div class="v">${esc(fmtInt(entry.llm_calls || 0))} / ${esc(fmtInt(entry.tool_calls || 0))}</div></div>
       </button>`;
     }).join('');
+    const focusId = state.restoreSessionFocusId || focusedSession;
+    state.restoreSessionFocusId = null;
+    if (focusId && typeof list.querySelector === 'function') {
+      const selector = `[data-session-id="${cssEscape(focusId)}"]`;
+      const restore = list.querySelector(selector);
+      if (restore && typeof restore.focus === 'function') restore.focus();
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1598,7 +1652,17 @@
       btn.setAttribute('tabindex', active ? '0' : '-1');
     });
     document.querySelectorAll('.view').forEach((view) => {
-      view.classList.toggle('active', view.id === 'view-' + tab);
+      const active = view.id === 'view-' + tab;
+      view.classList.toggle('active', active);
+      if (active) {
+        view.removeAttribute('hidden');
+        view.removeAttribute('inert');
+        view.setAttribute('aria-hidden', 'false');
+      } else {
+        view.setAttribute('hidden', '');
+        view.setAttribute('inert', '');
+        view.setAttribute('aria-hidden', 'true');
+      }
     });
     if (tab === 'diff') {
       if (!state.diff && !state.diffError) loadDiff(true);
@@ -1615,6 +1679,7 @@
   function selectSession(id) {
     if (!id || id === state.viewSession) return;
     state.viewSession = id;
+    if (state.tab === 'sessions') state.restoreSessionFocusId = id;
     state.detail = null;
     state.detailFresh = false;
     state.detailSelectionEpoch += 1;
@@ -1871,6 +1936,25 @@
       updateSetupCommand();
       renderSetupGuide();
     }
+    const exportCopy = $('copyExportCommand');
+    if (exportCopy) {
+      exportCopy.addEventListener('click', async () => {
+        const command = exportCommand();
+        const status = $('exportCopyStatus');
+        try {
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            throw new Error('Clipboard API unavailable');
+          }
+          await navigator.clipboard.writeText(command);
+          if (status) status.textContent = 'Command copied. Run it in your own terminal.';
+          exportCopy.textContent = 'Copied';
+        } catch (_) {
+          if (status) status.textContent = 'Copy failed. Select the command and copy it manually.';
+          exportCopy.textContent = 'Copy failed — select the command';
+        }
+      });
+    }
+    renderExportGuide();
 
     const search = $('timelineSearch');
     const clearSearch = $('clearTimelineSearch');
@@ -1898,9 +1982,26 @@
       const btn = event.target.closest('[data-toggle-seq]');
       if (!btn) return;
       const seq = Number(btn.getAttribute('data-toggle-seq'));
-      if (state.expandedEvents.has(seq)) state.expandedEvents.delete(seq);
-      else state.expandedEvents.add(seq);
-      renderTimeline(true);
+      if (!Number.isSafeInteger(seq)) return;
+      const expanded = !state.expandedEvents.has(seq);
+      if (expanded) state.expandedEvents.add(seq);
+      else state.expandedEvents.delete(seq);
+      // Update only this event's existing controls. Rebuilding the whole
+      // timeline on every toggle loses keyboard focus and selection context.
+      btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      btn.setAttribute('aria-label', (expanded ? 'Hide' : 'Show') + ' payload for event ' + padSeq(seq));
+      btn.textContent = expanded ? 'Hide payload' : 'Payload';
+      const article = typeof btn.closest === 'function' ? btn.closest('[data-seq]') : null;
+      const payload = article && typeof article.querySelector === 'function'
+        ? article.querySelector('.event-payload') : null;
+      if (payload) {
+        payload.classList.toggle('hidden', !expanded);
+        if (expanded) payload.removeAttribute('hidden');
+        else payload.setAttribute('hidden', '');
+      }
+      // Record the post-toggle signature without replacing the timeline.
+      // The next background poll can then keep this exact button focused.
+      state.lastTimelineSig = currentTimelineSignature();
     });
 
     bindApprovalGates();

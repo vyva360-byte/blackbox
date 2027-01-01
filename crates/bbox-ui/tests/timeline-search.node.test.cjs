@@ -114,3 +114,34 @@ test('a late detail for another session cannot show its rows or counts under cur
   assert.deepEqual(f.seqs(), []);
   assert.equal(f.get('timelineCount').textContent, 'Waiting for session data');
 });
+
+test('payload controls expose their region and expand in place', () => {
+  const f = fixture();
+  const html = f.get('timelineList').innerHTML;
+  assert.match(html, /data-toggle-seq="1"/);
+  assert.match(html, /aria-controls="event-payload-1"/);
+  assert.match(html, /aria-expanded="false"/);
+  assert.match(html, /aria-label="Show payload for event #00001"/);
+  assert.match(html, /id="event-payload-1"/);
+  assert.match(html, /role="region"/);
+  assert.match(html, /id="event-payload-1"[^>]*hidden/);
+});
+
+test('payload toggle preserves button identity and does not rebuild on the next poll', () => {
+  const f = fixture();
+  const payload = new Element();
+  payload.attrs.hidden = '';
+  const article = { querySelector: selector => selector === '.event-payload' ? payload : null };
+  const button = new Element({ 'data-toggle-seq': '1', 'aria-expanded': 'false' });
+  button.closest = selector => selector === '[data-seq]' ? article : null;
+  f.get('timelineList').fire('click', { target: { closest: () => button } });
+  assert.equal(button.attrs['aria-expanded'], 'true');
+  assert.equal(button.attrs['aria-label'], 'Hide payload for event #00001');
+  assert.equal(button.textContent, 'Hide payload');
+  assert.equal(payload.attrs.hidden, undefined);
+  assert.equal(f.state.expandedEvents.has(1), true);
+  const listHtmlAfterToggle = f.get('timelineList').innerHTML;
+  f.renderTimeline(false);
+  assert.equal(f.get('timelineList').innerHTML, listHtmlAfterToggle);
+  assert.equal(f.state.expandedEvents.has(1), true);
+});

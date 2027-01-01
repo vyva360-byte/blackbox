@@ -164,11 +164,12 @@
           </li>
         </ol>
       </details>
-      <div id="timelineList" class="timeline" aria-live="polite"></div>
+      <p class="view-help" id="timelineHelp">Payload buttons expand in place. Keyboard: use Tab to reach a payload, Enter or Space to toggle it, and Escape in search to clear the query.</p>
+      <div id="timelineList" class="timeline" aria-label="Session events" aria-describedby="timelineHelp"></div>
       <div class="empty hidden" id="timelineEmpty"></div>
     </section>
 
-    <section class="panel view" id="view-approvals" role="tabpanel" aria-labelledby="tabApprovals">
+    <section class="panel view" id="view-approvals" role="tabpanel" aria-labelledby="tabApprovals" hidden inert aria-hidden="true">
       <div class="view-head">
         <div>
           <h2>Human Approval Gates</h2>
@@ -176,7 +177,10 @@
         </div>
         <label class="toggle"><input type="checkbox" id="allSessionsToggle" checked /> <span>Show pending from all sessions</span></label>
       </div>
-      <div class="approval-subtabs" role="tablist" aria-label="Approval categories">
+      <div class="decision-guide" id="approvalGuide">
+        <strong>Review before you decide.</strong> Approval is one-time unless you choose <em>Allow Session</em> for a tool call. Feedback and answers are returned to the waiting agent but cannot bypass policy. Expired or conflicted decisions stay fail-closed.
+      </div>
+      <div class="approval-subtabs" role="tablist" aria-label="Approval categories" aria-describedby="approvalGuide">
         <button class="approval-subtab active" type="button" role="tab" id="approvalTabPlan"
           data-approval-filter="plan" aria-selected="true" aria-controls="approval-panel-plan"
           tabindex="0">Plan <span class="subtab-count" data-approval-count="plan">0</span></button>
@@ -208,7 +212,7 @@
       <div id="approvalHistory" class="history-list"></div>
     </section>
 
-    <section class="panel view" id="view-diff" role="tabpanel" aria-labelledby="tabDiff">
+    <section class="panel view" id="view-diff" role="tabpanel" aria-labelledby="tabDiff" hidden inert aria-hidden="true">
       <div class="view-head">
         <div>
           <h2>Shadow FS Diff &amp; Atomic Rewind</h2>
@@ -219,19 +223,29 @@
           <button class="btn danger" id="rollbackBtn" type="button">⟲ Atomic Rollback</button>
         </div>
       </div>
+      <div class="decision-guide" id="rewindGuide">
+        <strong>Preview is not a rollback.</strong> Select a step, review the dry-run counts and paths, then confirm once. Pause other workspace writers; confirmation consumes the single-use plan. New files are archived, never deleted.
+      </div>
       <div id="diffStats" class="diff-stats"></div>
       <div id="rewindPanel" class="rewind-panel hidden" aria-live="polite"></div>
       <div id="diffList" class="diff-list"></div>
       <div class="empty hidden" id="diffEmpty"></div>
     </section>
 
-    <section class="panel view" id="view-sessions" role="tabpanel" aria-labelledby="tabSessions">
+    <section class="panel view" id="view-sessions" role="tabpanel" aria-labelledby="tabSessions" hidden inert aria-hidden="true">
       <div class="view-head">
         <div>
           <h2>Sessions</h2>
           <p class="view-sub">Every recorded session in this ledger, newest first. Select one to inspect its timeline and diff.</p>
         </div>
         <button class="btn ghost sm" id="selectLiveBtn" type="button">Jump to live session</button>
+      </div>
+      <div class="export-guide">
+        <strong>Local evidence export</strong>
+        <p>Copy a fixed command for the selected session. It writes JSON locally; it does not upload evidence or start an agent. Review exported payloads before sharing.</p>
+        <pre id="exportCommand" class="setup-command" aria-live="polite">bbox export --session latest --include-events --out blackbox-session.json</pre>
+        <button class="btn ghost sm" id="copyExportCommand" type="button">Copy export command</button>
+        <span id="exportCopyStatus" class="copy-status" role="status" aria-live="polite"></span>
       </div>
       <div id="sessionsList" class="sessions-list" aria-live="polite"></div>
     </section>

@@ -570,6 +570,21 @@ a:hover { text-decoration: underline; }
 /* Timeline                                                            */
 /* ------------------------------------------------------------------ */
 /* Metadata search operates on the already-loaded session timeline. */
+.view-help { color: var(--text-2); font-size: 11.5px; line-height: 1.5; margin: -4px 0 10px; }
+.decision-guide,
+.export-guide { margin: 0 0 12px; padding: 11px 13px; border: 1px solid var(--line-2); border-left: 3px solid var(--solar); border-radius: 8px; background: var(--panel-2); color: var(--text-2); font-size: 12px; line-height: 1.55; }
+.decision-guide strong,
+.export-guide strong { color: var(--text); }
+.export-guide p { margin: 4px 0 8px; }
+.export-guide .setup-command { margin: 6px 0 8px; }
+.copy-status { display: inline-block; margin-left: 8px; color: var(--text-2); font-size: 11px; }
+.session-card:focus-visible,
+.event-toggle:focus-visible,
+.approval-clear:focus-visible,
+.approval-option input:focus-visible,
+.approval-freetext textarea:focus-visible,
+.decision-guide a:focus-visible { outline: 2px solid var(--solar-b); outline-offset: 3px; }
+
 .setup-guide {
   border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
   color: var(--text-2); font-size: 13px; line-height: 1.55;

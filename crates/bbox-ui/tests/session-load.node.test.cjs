@@ -10,7 +10,7 @@ const source = process.env.BLACKBOX_SESSIONS_BASELINE
   ? execFileSync('git', ['show', process.env.BLACKBOX_SESSIONS_BASELINE + ':crates/bbox-ui/assets/app.js'], {encoding:'utf8'})
   : fs.readFileSync(path.join(__dirname,'../assets/app.js'),'utf8');
 const marker = "  if (document.readyState === 'loading')";
-const exposed = source.replace(marker, '  globalThis.sessionTest = {state, refreshAll, renderTimeline, renderSessions, bind};\n' + marker);
+const exposed = source.replace(marker, '  globalThis.sessionTest = {state, refreshAll, renderTimeline, renderSessions, bind, exportCommand};\n' + marker);
 assert.notEqual(exposed, source);
 
 class Element {
@@ -42,9 +42,9 @@ function fixture() {
     return {ok:answer.status===200,status:answer.status,text:async()=>typeof answer.raw==='string'?answer.raw:JSON.stringify(answer.body)};
   }};
   vm.runInNewContext(exposed,ctx);
-  const {state,refreshAll,renderTimeline,renderSessions,bind}=ctx.sessionTest;
+  const {state,refreshAll,renderTimeline,renderSessions,bind,exportCommand}=ctx.sessionTest;
   get('setupHarness').value='opencode';bind();
-  return {state,get,calls,refreshAll,renderTimeline,renderSessions,
+  return {state,get,calls,refreshAll,renderTimeline,renderSessions,exportCommand,
     sessions(value){sessions=value;},status(value){status=value;},detailEvents(value){detail.events=value;},detailResponse(value){detailAnswer=value;}};
 }
 const entry = {session:{id:'synthetic-1',status:'completed',harness:'fixture'},events_count:1};
@@ -151,4 +151,44 @@ test('fresh sole-active list cannot auto-offer from cached zero detail when curr
     f.detailResponse(null);await f.refreshAll(false,false);
     assert.equal(f.get('setupGuide').open,true);
   }
+});
+
+test('session cards are native buttons and expose selected state accessibly', () => {
+  const f = fixture();
+  f.state.sessions = [entry];
+  f.state.sessionsLoad = 'ready';
+  f.state.viewSession = 'synthetic-1';
+  f.renderSessions();
+  const html = f.get('sessionsList').innerHTML;
+  assert.match(html, /<button type="button"[^>]*data-session-id="synthetic-1"/);
+  assert.match(html, /aria-pressed="true"/);
+  assert.doesNotMatch(html, /<div[^>]*data-session-id=/);
+});
+test('export command uses only a validated session id and safely falls back to latest', () => {
+  const f = fixture();
+  f.state.viewSession = 's_synthetic-1';
+  assert.equal(f.exportCommand(), 'bbox export --session s_synthetic-1 --include-events --out blackbox-session.json');
+  f.state.viewSession = 's_evil; touch /tmp/nope';
+  assert.equal(f.exportCommand(), 'bbox export --session latest --include-events --out blackbox-session.json');
+  f.state.viewSession = 's_valid_session-123';
+  assert.equal(f.exportCommand(), 'bbox export --session s_valid_session-123 --include-events --out blackbox-session.json');
+});
+
+test('unchanged session polling does not rebuild focused session controls', () => {
+  const f = fixture();
+  f.state.sessions = [{ session: { id: 's_selected', status: 'running' }, events_count: 1 }];
+  f.state.sessionsLoad = 'ready';
+  f.state.viewSession = 's_selected';
+  f.state.activeSessionId = 's_selected';
+  f.renderSessions();
+  const first = f.get('sessionsList').innerHTML;
+  assert.match(first, /data-session-id="s_selected"/);
+  f.get('sessionsList').innerHTML = 'focused-control-marker';
+  f.renderSessions();
+  assert.equal(f.get('sessionsList').innerHTML, 'focused-control-marker',
+    'same server data must not replace a focused session control');
+  f.state.sessions = [{ session: { id: 's_selected', status: 'running' }, events_count: 1 },
+    { session: { id: 's_new', status: 'running' }, events_count: 1 }];
+  f.renderSessions();
+  assert.match(f.get('sessionsList').innerHTML, /s_new/);
 });
