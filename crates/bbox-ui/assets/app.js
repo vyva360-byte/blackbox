@@ -1175,16 +1175,16 @@
     const unavailable = state.sessionsLoad === 'unavailable';
     if (unavailable && sessions.length === 0) {
       state.lastSessionSig = '';
-      list.innerHTML = '<div class="empty" role="status"><strong>Session list unavailable.</strong>Use Refresh to retry. If this continues, check the local BLACKBOX server.</div>';
+      list.innerHTML = '<div class="empty" role="status"><strong>Session list unavailable.</strong><p>The Inspector has not confirmed an empty ledger. Retry, or check the local BLACKBOX server.</p><div class="empty-actions"><button class="btn ghost sm" type="button" data-session-action="refresh">Retry session list</button></div></div>';
       return;
     }
     if (sessions.length === 0) {
       state.lastSessionSig = '';
-      list.innerHTML = '<div class="empty"><strong>No sessions in this ledger yet.</strong>Run <code>bbox wrap --policy balanced -- &lt;agent&gt;</code> or <code>bbox proxy</code> to create the first flight-recorder session.</div>';
+      list.innerHTML = '<div class="empty" role="status"><strong>No sessions in this ledger yet.</strong><p>Open the connection guide for a fixed wrap or proxy command. This page does not start an agent.</p><div class="empty-actions"><button class="btn ghost sm" type="button" data-session-action="open-setup">Open connection guide</button></div></div>';
       return;
     }
     const notice = unavailable
-      ? '<div class="empty" role="status"><strong>Session list unavailable.</strong>Showing last loaded sessions. Use Refresh to retry.</div>'
+      ? '<div class="empty" role="status"><strong>Session list unavailable.</strong><p>Showing last loaded sessions. Use Refresh to retry.</p><div class="empty-actions"><button class="btn ghost sm" type="button" data-session-action="refresh">Retry session list</button></div></div>'
       : '';
     const signature = JSON.stringify([state.viewSession || '', state.activeSessionId || '',
       state.sessionsLoad, sessions]);
@@ -1193,7 +1193,17 @@
     const focusedSession = active && typeof active.getAttribute === 'function'
       ? active.getAttribute('data-session-id') : null;
     state.lastSessionSig = signature;
-    list.innerHTML = notice + sessions.map((entry) => {
+    const selectedExists = sessions.some((entry) => entry && entry.session && entry.session.id === state.viewSession);
+    let selectionNotice = '';
+    if (!selectedExists) {
+      const title = state.viewSession ? 'Selected session is not in the current list.' : 'No session selected.';
+      const detail = state.viewSession
+        ? 'Choose another recorded session, or retry the list. The Inspector will not substitute a different session silently.'
+        : 'Choose a recorded session below to inspect its timeline, approvals, and export options.';
+      const actionLabel = state.activeSessionId ? 'Open live session' : 'Open most recent session';
+      selectionNotice = `<div class="empty" role="status"><strong>${title}</strong><p>${detail}</p><div class="empty-actions"><button class="btn ghost sm" type="button" data-session-action="select-current">${actionLabel}</button></div></div>`;
+    }
+    list.innerHTML = notice + selectionNotice + sessions.map((entry) => {
       const s = entry.session || {};
       const selected = s.id === state.viewSession;
       const live = s.id === state.activeSessionId;
@@ -1214,8 +1224,15 @@
     const focusId = state.restoreSessionFocusId || focusedSession;
     state.restoreSessionFocusId = null;
     if (focusId && typeof list.querySelector === 'function') {
-      const selector = `[data-session-id="${cssEscape(focusId)}"]`;
-      const restore = list.querySelector(selector);
+      let restore = list.querySelector(`[data-session-id="${cssEscape(focusId)}"]`);
+      if (!restore) {
+        // The focused row may have disappeared after a refresh. Keep keyboard
+        // focus in the list instead of dropping it to the document body.
+        const fallbackId = selectedExists ? state.viewSession
+          : (sessions[0] && sessions[0].session && sessions[0].session.id);
+        if (fallbackId) restore = list.querySelector(`[data-session-id="${cssEscape(fallbackId)}"]`);
+      }
+      if (!restore) restore = list.querySelector('[data-session-action]');
       if (restore && typeof restore.focus === 'function') restore.focus();
     }
   }
@@ -2037,6 +2054,30 @@
     });
 
     $('sessionsList').addEventListener('click', (event) => {
+      const action = event.target.closest('[data-session-action]');
+      if (action) {
+        const name = action.getAttribute('data-session-action');
+        if (name === 'refresh') {
+          if ($('refreshBtn')) $('refreshBtn').focus();
+          refreshAll(true, true);
+        } else if (name === 'open-setup') {
+          setTab('timeline');
+          const guide = $('setupGuide');
+          if (guide) guide.open = true;
+          const harness = $('setupHarness');
+          if (harness && typeof harness.focus === 'function') harness.focus();
+        } else if (name === 'select-current') {
+          const sessions = state.sessions || [];
+          const current = sessions.some((entry) => entry && entry.session && entry.session.id === state.activeSessionId)
+            ? state.activeSessionId
+            : (sessions[0] && sessions[0].session && sessions[0].session.id);
+          if (current) {
+            state.restoreSessionFocusId = current;
+            selectSession(current);
+          }
+        }
+        return;
+      }
       const card = event.target.closest('[data-session-id]');
       if (!card) return;
       selectSession(card.getAttribute('data-session-id'));
