@@ -40,6 +40,10 @@
     expandedEvents: new Set(),
     filter: 'all',
     timelineQuery: '',
+    // Event sequence last announced by the timeline live region. This is
+    // deliberately independent of filters and search so a poll never
+    // re-announces the same recorded events.
+    timelineAnnouncedSeq: 0,
     tab: 'timeline',
     allSessions: true,
     connected: false,
@@ -526,6 +530,26 @@
   }
 
 
+  // Announce only events appended after the selected session's initial load.
+  // Filtering/searching never changes this cursor, and a mismatched detail
+  // response cannot announce another session's events.
+  function announceNewTimelineEvents(events) {
+    const detail = state.detail;
+    if (!state.loadedOnce || !detail || !detail.session || detail.session.id !== state.viewSession) return;
+    const latest = events.reduce((max, ev) => Math.max(max, Number(ev.seq) || 0), 0);
+    const previous = state.timelineAnnouncedSeq || 0;
+    if (!latest) {
+      state.timelineAnnouncedSeq = 0;
+      return;
+    }
+    if (latest <= previous) return;
+    state.timelineAnnouncedSeq = latest;
+    if (!previous) return; // Initial hydration is not a new-event alert.
+    const added = events.filter((ev) => Number(ev.seq) > previous).length;
+    const announcer = $('timelineNewEvents');
+    if (announcer) announcer.textContent = `${added} new event${added === 1 ? '' : 's'} recorded.`;
+  }
+
   // A stable signature for exactly the rendered inputs. Payload toggles update
   // this after changing local state so the next poll does not rebuild the
   // timeline and steal focus from the button the operator just used.
@@ -564,6 +588,7 @@
     const events = currentDetail && Array.isArray(detail.events) ? detail.events.slice().reverse() : [];
     const terms = state.timelineQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const filtered = events.filter((ev) => passesFilter(ev) && matchesTimelineQuery(ev, terms));
+    announceNewTimelineEvents(events);
     renderSetupGuide();
     const count = $('timelineCount');
     const countText = sessionsUnavailable
