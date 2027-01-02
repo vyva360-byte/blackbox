@@ -15,6 +15,7 @@
     sessions: [],
     sessionsLoad: 'loading',
     sessionsActiveId: null,
+    sessionsTabStopId: null,
     allApprovals: [],
     approvalIndex: new Map(),
     approvalAnswers: new Map(),
@@ -1163,6 +1164,18 @@
   // ------------------------------------------------------------------
   // Rendering: sessions
   // ------------------------------------------------------------------
+  function setSessionTabStop(id) {
+    if (!id || !(state.sessions || []).some((entry) => entry && entry.session && entry.session.id === id)) return false;
+    state.sessionsTabStopId = id;
+    const list = $('sessionsList');
+    if (list && typeof list.querySelectorAll === 'function') {
+      list.querySelectorAll('[data-session-id]').forEach((card) => {
+        card.setAttribute('tabindex', card.getAttribute('data-session-id') === id ? '0' : '-1');
+      });
+    }
+    return true;
+  }
+
   function renderSessions() {
     const list = $('sessionsList');
     renderExportGuide();
@@ -1194,6 +1207,12 @@
       ? active.getAttribute('data-session-id') : null;
     state.lastSessionSig = signature;
     const selectedExists = sessions.some((entry) => entry && entry.session && entry.session.id === state.viewSession);
+    // Roving tabindex keeps the session list to one Tab stop. Arrow keys
+    // move focus between real cards; selection still happens on Enter/Space.
+    if (!sessions.some((entry) => entry && entry.session && entry.session.id === state.sessionsTabStopId)) {
+      state.sessionsTabStopId = selectedExists ? state.viewSession
+        : (sessions[0] && sessions[0].session && sessions[0].session.id) || null;
+    }
     let selectionNotice = '';
     if (!selectedExists) {
       const title = state.viewSession ? 'Selected session is not in the current list.' : 'No session selected.';
@@ -1209,7 +1228,8 @@
       const live = s.id === state.activeSessionId;
       const statusCls = 'chip status-' + String(s.status || '');
       const pending = Number(entry.pending_approvals || 0);
-      return `<button type="button" class="session-card${selected ? ' selected' : ''}" data-session-id="${esc(s.id)}" aria-pressed="${selected ? 'true' : 'false'}">
+      const tabStop = s.id === state.sessionsTabStopId;
+      return `<button type="button" class="session-card${selected ? ' selected' : ''}" data-session-id="${esc(s.id)}" aria-pressed="${selected ? 'true' : 'false'}" tabindex="${tabStop ? '0' : '-1'}">
         <div>
           <div class="session-id">${esc(s.id)} ${live ? '<span class="badge orange">LIVE</span>' : ''} <span class="${esc(statusCls)}">${esc(s.status || 'unknown')}</span>${pending > 0 ? ` <span class="badge red">${pending} pending</span>` : ''}</div>
           <div class="session-sub">${esc(s.harness || 'generic')} · started ${esc(fmtDateTime(s.started_at))} · ${esc(s.cwd || '')}</div>
@@ -1233,7 +1253,13 @@
         if (fallbackId) restore = list.querySelector(`[data-session-id="${cssEscape(fallbackId)}"]`);
       }
       if (!restore) restore = list.querySelector('[data-session-action]');
-      if (restore && typeof restore.focus === 'function') restore.focus();
+      if (restore && typeof restore.focus === 'function') {
+        restore.focus();
+        // Focus alone is enough for a real browser, but also synchronize the
+        // roving tabindex for DOM implementations that do not dispatch a
+        // focusin event when focus() is called programmatically.
+        if (typeof restore.getAttribute === 'function') setSessionTabStop(restore.getAttribute('data-session-id'));
+      }
     }
   }
 
@@ -2053,6 +2079,30 @@
       renderApprovals();
     });
 
+    $('sessionsList').addEventListener('keydown', (event) => {
+      const current = event.target.closest('[data-session-id]');
+      if (!current) return;
+      const cards = Array.from($('sessionsList').querySelectorAll('[data-session-id]'));
+      const index = cards.indexOf(current);
+      if (index < 0 || cards.length === 0) return;
+      let next = null;
+      if (event.key === 'ArrowDown') next = (index + 1) % cards.length;
+      else if (event.key === 'ArrowUp') next = (index - 1 + cards.length) % cards.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = cards.length - 1;
+      if (next === null || !cards[next]) return;
+      event.preventDefault();
+      const nextId = cards[next].getAttribute('data-session-id');
+      if (!setSessionTabStop(nextId)) return;
+      const target = $('sessionsList').querySelector(`[data-session-id="${cssEscape(nextId)}"]`);
+      if (target && typeof target.focus === 'function') target.focus();
+      else if (cards[next] && typeof cards[next].focus === 'function') cards[next].focus();
+    });
+    $('sessionsList').addEventListener('focusin', (event) => {
+      const card = event.target.closest('[data-session-id]');
+      if (!card) return;
+      setSessionTabStop(card.getAttribute('data-session-id'));
+    });
     $('sessionsList').addEventListener('click', (event) => {
       const action = event.target.closest('[data-session-action]');
       if (action) {
